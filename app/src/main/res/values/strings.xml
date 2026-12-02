@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Task Tracker</string>
+    <string name="tracker_tab">Task Tracker</string>
+    <string name="novapad_tab">NovaPad</string>
+</resources>

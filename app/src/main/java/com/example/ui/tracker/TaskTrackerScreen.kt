@@ -1,0 +1,657 @@
+package com.example.ui.tracker
+
+import android.content.Intent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Redo
+import androidx.compose.material.icons.automirrored.outlined.Undo
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Alarm
+import androidx.compose.material.icons.outlined.Clear
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.FilterList
+import androidx.compose.material.icons.outlined.FormatListBulleted
+import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Save
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.SwapVert
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
+import com.example.R
+import com.example.model.SortColumn
+import com.example.model.TaskDateUtils
+import com.example.model.TaskItem
+import com.example.ui.theme.StatusAmberBgDark
+import com.example.ui.theme.StatusAmberBgLight
+import com.example.ui.theme.StatusAmberTextDark
+import com.example.ui.theme.StatusAmberTextLight
+import com.example.viewmodel.MainUiState
+import com.example.viewmodel.MainViewModel
+import java.io.File
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun TaskTrackerScreen(
+    state: MainUiState,
+    viewModel: MainViewModel,
+    onOpenVersions: () -> Unit,
+    onOpenLists: () -> Unit,
+    onOpenTrash: () -> Unit
+) {
+    val context = LocalContext.current
+    val dark = state.trackerDarkMode
+    var editingTask by remember { mutableStateOf<TaskItem?>(null) }
+    var showFiltersExpanded by remember { mutableStateOf(false) }
+
+    fun shareCsvExport() {
+        val csv = viewModel.buildFilteredCsv()
+        val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
+        val file = File(exportDir, "Daily-Task-Tracker-${TaskDateUtils.todayIso()}.csv")
+        file.writeText(csv)
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/csv"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(intent, "Export Tasks CSV"))
+    }
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        floatingActionButton = {
+            FloatingActionButton(
+                onClick = { editingTask = viewModel.addTask() },
+                containerColor = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
+                modifier = Modifier.testTag("add_task_fab")
+            ) {
+                Icon(Icons.Outlined.Add, contentDescription = "Add task")
+            }
+        }
+    ) { innerPadding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+            contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 92.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            // Session expired banner
+            if (state.drive.sessionExpired) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (dark) StatusAmberBgDark else StatusAmberBgLight,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = "Google session expired — sign in again to keep syncing.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (dark) StatusAmberTextDark else StatusAmberTextLight,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Button(onClick = { viewModel.launchGoogleSignIn(context) }) {
+                                Text("Sign in")
+                            }
+                        }
+                    }
+                }
+            }
+
+            // KPI Row
+            item {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    KpiCard("Total tasks", state.kpis.total.toString(), modifier = Modifier.width(118.dp))
+                    KpiCard("Done", state.kpis.done.toString(), modifier = Modifier.width(96.dp))
+                    KpiCard("In progress", state.kpis.inProgress.toString(), modifier = Modifier.width(114.dp))
+                    KpiCard("% done", state.kpis.percentDone?.let { "$it%" } ?: "–", modifier = Modifier.width(96.dp))
+                    KpiCard(
+                        "Overdue",
+                        state.kpis.overdue.toString(),
+                        isWarning = state.kpis.overdue > 0,
+                        modifier = Modifier.width(104.dp)
+                    )
+                }
+            }
+
+            // Due-soon Banner
+            if (state.kpis.dueSoonCount > 0) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (dark) StatusAmberBgDark else StatusAmberBgLight,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { viewModel.toggleDueSoonOnly() }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                Icons.Outlined.Alarm,
+                                contentDescription = null,
+                                tint = if (dark) StatusAmberTextDark else StatusAmberTextLight,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "${state.kpis.dueSoonCount} task(s) due within 7 days (${state.kpis.dueSoonOverdueCount} overdue) — tap to ${if (state.filters.dueSoonOnly) "show all" else "filter"}",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (dark) StatusAmberTextDark else StatusAmberTextLight
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Action Toolbar
+            item {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                ) {
+                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Button(
+                                onClick = { editingTask = viewModel.addTask() },
+                                modifier = Modifier.testTag("toolbar_add_button")
+                            ) {
+                                Icon(Icons.Outlined.Add, null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Add task")
+                            }
+                            OutlinedButton(
+                                onClick = { viewModel.saveToDrive(manual = true) },
+                                modifier = Modifier.testTag("toolbar_save_button")
+                            ) {
+                                Icon(Icons.Outlined.Save, null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(if (state.drive.isSyncing) "Saving…" else "Save")
+                            }
+                            IconButton(
+                                onClick = { viewModel.refreshFromDrive() },
+                                enabled = state.drive.isSignedIn && state.drive.sheetId.isNotBlank()
+                            ) {
+                                Icon(Icons.Outlined.Refresh, contentDescription = "Refresh from Drive")
+                            }
+                            IconButton(onClick = onOpenLists) {
+                                Icon(Icons.Outlined.FormatListBulleted, contentDescription = "Edit choice lists")
+                            }
+                            IconButton(
+                                onClick = { viewModel.undoTasks() },
+                                enabled = state.canUndoTask
+                            ) {
+                                Icon(Icons.AutoMirrored.Outlined.Undo, contentDescription = "Undo")
+                            }
+                            IconButton(
+                                onClick = { viewModel.redoTasks() },
+                                enabled = state.canRedoTask
+                            ) {
+                                Icon(Icons.AutoMirrored.Outlined.Redo, contentDescription = "Redo")
+                            }
+                            IconButton(
+                                onClick = { shareCsvExport() },
+                                enabled = state.filteredTasks.isNotEmpty()
+                            ) {
+                                Icon(Icons.Outlined.Download, contentDescription = "Export CSV")
+                            }
+                            AssistChip(
+                                onClick = onOpenTrash,
+                                label = { Text(if (state.trash.isNotEmpty()) "Trash (${state.trash.size})" else "Trash") },
+                                leadingIcon = { Icon(Icons.Outlined.DeleteOutline, null, modifier = Modifier.size(16.dp)) }
+                            )
+                            FilterChip(
+                                selected = state.filters.dueSoonOnly,
+                                onClick = { viewModel.toggleDueSoonOnly() },
+                                label = { Text("Due soon") },
+                                leadingIcon = { Icon(Icons.Outlined.Alarm, null, modifier = Modifier.size(16.dp)) }
+                            )
+                        }
+
+                        // Sync badge + Bulk actions if selected
+                        if (state.drive.syncLabel.isNotBlank() || state.selectedTaskIds.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                if (state.drive.syncLabel.isNotBlank()) {
+                                    Surface(
+                                        shape = RoundedCornerShape(20.dp),
+                                        color = MaterialTheme.colorScheme.surfaceVariant
+                                    ) {
+                                        Text(
+                                            text = state.drive.syncLabel,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
+                                Spacer(Modifier.weight(1f))
+                                if (state.selectedTaskIds.isNotEmpty()) {
+                                    AssistChip(
+                                        onClick = { viewModel.duplicateSelected() },
+                                        label = { Text("Duplicate (${state.selectedTaskIds.size})") },
+                                        leadingIcon = { Icon(Icons.Outlined.ContentCopy, null, modifier = Modifier.size(15.dp)) }
+                                    )
+                                    AssistChip(
+                                        onClick = { viewModel.deleteSelectedToTrash() },
+                                        label = { Text("Delete (${state.selectedTaskIds.size})") },
+                                        leadingIcon = { Icon(Icons.Outlined.DeleteOutline, null, modifier = Modifier.size(15.dp)) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Search & Filter Bar
+            item {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                ) {
+                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = state.filters.search,
+                                onValueChange = { q -> viewModel.updateFilters { it.copy(search = q) } },
+                                placeholder = { Text("Search all columns…") },
+                                leadingIcon = { Icon(Icons.Outlined.Search, null) },
+                                trailingIcon = {
+                                    if (state.filters.search.isNotEmpty()) {
+                                        IconButton(onClick = { viewModel.updateFilters { it.copy(search = "") } }) {
+                                            Icon(Icons.Outlined.Clear, contentDescription = "Clear search")
+                                        }
+                                    }
+                                },
+                                singleLine = true,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("task_search_input")
+                            )
+                            IconButton(onClick = { showFiltersExpanded = !showFiltersExpanded }) {
+                                Icon(
+                                    Icons.Outlined.FilterList,
+                                    contentDescription = "Toggle filters",
+                                    tint = if (showFiltersExpanded) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            SortMenuButton(
+                                currentSort = state.filters.sortColumn,
+                                ascending = state.filters.sortAscending,
+                                onSelectSort = { viewModel.setSort(it) }
+                            )
+                        }
+
+                        AnimatedVisibility(visible = showFiltersExpanded) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    FilterDropdownChip(
+                                        label = "Status",
+                                        selected = state.filters.status,
+                                        options = state.choiceLists.statuses,
+                                        onSelect = { v -> viewModel.updateFilters { it.copy(status = v) } },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    FilterDropdownChip(
+                                        label = "Priority",
+                                        selected = state.filters.priority,
+                                        options = state.choiceLists.priorities,
+                                        onSelect = { v -> viewModel.updateFilters { it.copy(priority = v) } },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    FilterDropdownChip(
+                                        label = "Customer",
+                                        selected = state.filters.customer,
+                                        options = state.choiceLists.customers,
+                                        onSelect = { v -> viewModel.updateFilters { it.copy(customer = v) } },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    FilterDropdownChip(
+                                        label = "IC / Device",
+                                        selected = state.filters.ic,
+                                        options = state.choiceLists.ics,
+                                        onSelect = { v -> viewModel.updateFilters { it.copy(ic = v) } },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "${state.filteredTasks.size} of ${state.allTasks.size} tasks shown",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        TextButton(onClick = { viewModel.toggleSelectAllFiltered() }) {
+                                            Text("Select all")
+                                        }
+                                        TextButton(onClick = { viewModel.clearFilters() }) {
+                                            Text("Reset filters")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Empty / Onboarding State
+            if (state.allTasks.isEmpty()) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(18.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Image(
+                                painter = painterResource(id = R.drawable.img_empty_tasks),
+                                contentDescription = "Task tracker and NovaPad sync illustration",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(160.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                            )
+                            Text(
+                                text = "Ready to track tasks & sync with Drive",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = "Add your own tasks right away (saved offline automatically), load sample demo tasks, or connect your Google Sheet.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(onClick = { editingTask = viewModel.addTask() }) {
+                                    Text("+ Add Task")
+                                }
+                                OutlinedButton(
+                                    onClick = { viewModel.loadDemoData() },
+                                    modifier = Modifier.testTag("load_demo_button")
+                                ) {
+                                    Text("Load Demo Tasks")
+                                }
+                                OutlinedButton(onClick = { viewModel.openSetupSheet(true) }) {
+                                    Icon(Icons.Outlined.Settings, null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Google Drive Setup")
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (state.filteredTasks.isEmpty()) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text("No tasks match your current filters.", style = MaterialTheme.typography.titleSmall)
+                            TextButton(onClick = { viewModel.clearFilters() }) {
+                                Text("Clear filters")
+                            }
+                        }
+                    }
+                }
+            } else {
+                items(state.filteredTasks, key = { it.id }) { task ->
+                    TaskItemCard(
+                        task = task,
+                        isSelected = task.id in state.selectedTaskIds,
+                        darkTheme = dark,
+                        statuses = state.choiceLists.statuses,
+                        onToggleSelect = { viewModel.toggleSelectTask(task.id) },
+                        onQuickStatusChange = { newStatus ->
+                            viewModel.updateTask(task.copy(status = newStatus))
+                        },
+                        onEdit = { editingTask = task },
+                        onRepeatWeekly = { viewModel.completeAndRepeatWeekly(task) },
+                        onDeleteToTrash = { viewModel.deleteTaskToTrash(task) }
+                    )
+                }
+            }
+        }
+    }
+
+    editingTask?.let { taskToEdit ->
+        TaskEditBottomSheet(
+            task = taskToEdit,
+            choiceLists = state.choiceLists,
+            darkTheme = dark,
+            isDriveConnected = state.drive.isSignedIn && state.drive.sheetId.isNotBlank(),
+            onDismiss = { editingTask = null },
+            onSave = { updated -> viewModel.updateTask(updated) },
+            onAttachFile = { id, name, mime, bytes ->
+                viewModel.attachDriveFileToTask(id, name, mime, bytes)
+            }
+        )
+    }
+
+    if (state.showConflictDialog) {
+        AlertDialog(
+            onDismissRequest = { viewModel.dismissConflictDialog() },
+            title = { Text("Sheet changed externally") },
+            text = {
+                Text("This sheet changed in Google Drive since you loaded it (another tab, device, or person). Overwrite those changes with your edits?")
+            },
+            confirmButton = {
+                Button(onClick = { viewModel.resolveConflictOverwrite() }) {
+                    Text("Overwrite")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { viewModel.dismissConflictDialog() }) {
+                    Text("Keep local edits")
+                }
+            }
+        )
+    }
+
+    if (state.xlsxConversionPromptId != null) {
+        AlertDialog(
+            onDismissRequest = { viewModel.dismissXlsxPrompt() },
+            title = { Text("Convert Excel (.xlsx) file?") },
+            text = {
+                Text("This file is still in Excel (.xlsx) format, which Google Sheets cannot edit remotely. Create a converted Google Sheets copy in your Drive now and connect to it?")
+            },
+            confirmButton = {
+                Button(onClick = { viewModel.confirmConvertXlsx() }) {
+                    Text("Convert & Connect")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { viewModel.dismissXlsxPrompt() }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun SortMenuButton(
+    currentSort: SortColumn,
+    ascending: Boolean,
+    onSelectSort: (SortColumn) -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        IconButton(onClick = { expanded = true }) {
+            Icon(Icons.Outlined.SwapVert, contentDescription = "Sort tasks")
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            SortColumn.entries.forEach { col ->
+                val active = col == currentSort
+                val arrow = if (active) (if (ascending) " ▲" else " ▼") else ""
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = col.label + arrow,
+                            fontWeight = if (active) FontWeight.Bold else FontWeight.Normal
+                        )
+                    },
+                    onClick = {
+                        onSelectSort(col)
+                        expanded = false
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FilterDropdownChip(
+    label: String,
+    selected: String,
+    options: List<String>,
+    onSelect: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Box(modifier = modifier) {
+        FilterChip(
+            selected = selected.isNotEmpty(),
+            onClick = { expanded = true },
+            label = { Text(selected.ifEmpty { "All $label" }, maxLines = 1) },
+            trailingIcon = if (selected.isNotEmpty()) {
+                {
+                    Icon(
+                        Icons.Outlined.Close,
+                        contentDescription = "Clear $label filter",
+                        modifier = Modifier
+                            .size(16.dp)
+                            .clickable { onSelect("") }
+                    )
+                }
+            } else null,
+            modifier = Modifier.fillMaxWidth()
+        )
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            DropdownMenuItem(
+                text = { Text("All $label") },
+                onClick = {
+                    onSelect("")
+                    expanded = false
+                }
+            )
+            options.forEach { opt ->
+                DropdownMenuItem(
+                    text = { Text(opt) },
+                    onClick = {
+                        onSelect(opt)
+                        expanded = false
+                    }
+                )
+            }
+        }
+    }
+}

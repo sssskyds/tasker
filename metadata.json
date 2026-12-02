@@ -1,0 +1,8 @@
+{
+  "name": "Task Tracker",
+  "description": "Daily Task Tracker and NovaPad multi-tab code & markdown notepad with Google Drive & Sheets sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
