@@ -11,7 +11,11 @@ import com.example.data.remote.DriveFileEntry
 import com.example.data.remote.GoogleApiException
 import com.example.data.remote.OAuthSignInResult
 import com.example.data.remote.SaveTasksOutcome
+import com.example.model.CalendarDateFilter
+import com.example.model.CalendarItemKind
+import com.example.model.CalendarMode
 import com.example.model.ChoiceLists
+import com.example.model.ConflictSummary
 import com.example.model.DriveSyncState
 import com.example.model.FilterPreset
 import com.example.model.MainSection
@@ -56,6 +60,7 @@ data class TaskKpis(
     val total: Int = 0,
     val done: Int = 0,
     val inProgress: Int = 0,
+    val blocked: Int = 0,
     val percentDone: Int? = null,
     val overdue: Int = 0,
     val dueSoonCount: Int = 0,
@@ -75,14 +80,18 @@ data class NovaFindState(
 
 data class MainUiState(
     val activeSection: MainSection = MainSection.TRACKER,
-    val trackerViewMode: TrackerViewMode = TrackerViewMode.LIST,
+    val trackerViewMode: TrackerViewMode = TrackerViewMode.CALENDAR,
+    val calendarMode: CalendarMode = CalendarMode.MONTH,
+    val calendarDateFilter: CalendarDateFilter = CalendarDateFilter.ALL,
+    val selectedCalendarDate: String = TaskDateUtils.todayIso(),
     val trackerDarkMode: Boolean = false,
     val drive: DriveSyncState = DriveSyncState(),
     val allTasks: List<TaskItem> = emptyList(),
     val filteredTasks: List<TaskItem> = emptyList(),
     val kpis: TaskKpis = TaskKpis(),
     val filters: TaskFilters = TaskFilters(),
-    val filterPresets: List<FilterPreset> = emptyList(),
+    val filterPresets: List<FilterPreset> = FilterPreset.BUILT_IN_PRESETS,
+    val activePresetId: String = FilterPreset.ID_ALL,
     val choiceLists: ChoiceLists = ChoiceLists(),
     val selectedTaskIds: Set<String> = emptySet(),
     val trash: List<TrashedTask> = emptyList(),
@@ -93,6 +102,7 @@ data class MainUiState(
     val canUndoTask: Boolean = false,
     val canRedoTask: Boolean = false,
     val showConflictDialog: Boolean = false,
+    val conflictSummary: ConflictSummary? = null,
     val showSetupSheet: Boolean = false,
     val showDrivePickerDialog: Boolean = false,
     val xlsxConversionPromptId: String? = null,
@@ -122,8 +132,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val toastEvents: SharedFlow<ToastEvent> = _toastEvents.asSharedFlow()
 
     private val _activeSection = MutableStateFlow(MainSection.TRACKER)
-    private val _trackerViewMode = MutableStateFlow(TrackerViewMode.LIST)
+    private val _trackerViewMode = MutableStateFlow(TrackerViewMode.CALENDAR)
+    private val _calendarMode = MutableStateFlow(CalendarMode.MONTH)
+    private val _calendarDateFilter = MutableStateFlow(CalendarDateFilter.ALL)
+    private val _selectedCalendarDate = MutableStateFlow(TaskDateUtils.todayIso())
     private val _filters = MutableStateFlow(TaskFilters())
+    private val _activePresetId = MutableStateFlow(FilterPreset.ID_ALL)
     private val _selectedIds = MutableStateFlow<Set<String>>(emptySet())
     private val _driveRuntime = MutableStateFlow(DriveSyncState())
     private val _versions = MutableStateFlow<List<VersionSnapshot>>(emptyList())
@@ -131,11 +145,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _driveFiles = MutableStateFlow<List<DriveFileEntry>>(emptyList())
     private val _driveFilesLoading = MutableStateFlow(false)
     private val _showConflictDialog = MutableStateFlow(false)
+    private val _conflictSummary = MutableStateFlow<ConflictSummary?>(null)
     private val _showSetupSheet = MutableStateFlow(false)
     private val _showDrivePicker = MutableStateFlow(false)
     private val _xlsxPromptId = MutableStateFlow<String?>(null)
     private val _pendingEditTaskId = MutableStateFlow<String?>(null)
     private var signInJob: Job? = null
+    private var pendingConflictBaseRows: List<List<String>> = emptyList()
+    private var pendingConflictRemoteRows: List<List<String>> = emptyList()
 
     private val _novaTabs = MutableStateFlow<List<NovaTab>>(emptyList())
     private val _activeNovaIndex = MutableStateFlow(0)
@@ -171,6 +188,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         BaseData(tasks, trash, localSnaps, prefs)
     }
 
+    private val calendarUiFlow = combine(
+        _calendarMode,
+        _calendarDateFilter,
+        _selectedCalendarDate,
+        _activePresetId
+    ) { calMode, calFilter, calDate, presetId ->
+        CalendarUiMeta(calMode, calFilter, calDate, presetId)
+    }
+
     private val trackerUiFlow = combine(
         _activeSection,
         _trackerViewMode,
@@ -178,8 +204,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _selectedIds,
         _driveRuntime,
         _canUndoRedo,
-        _pendingEditTaskId
+        _pendingEditTaskId,
+        calendarUiFlow
     ) { arr ->
+        @Suppress("UNCHECKED_CAST")
+        val cal = arr[7] as CalendarUiMeta
         @Suppress("UNCHECKED_CAST")
         TrackerUiMeta(
             section = arr[0] as MainSection,
@@ -188,7 +217,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             selectedIds = arr[3] as Set<String>,
             drive = arr[4] as DriveSyncState,
             undoRedo = arr[5] as Pair<Boolean, Boolean>,
-            pendingEditTaskId = arr[6] as String?
+            pendingEditTaskId = arr[6] as String?,
+            calendarMode = cal.mode,
+            calendarDateFilter = cal.dateFilter,
+            selectedCalendarDate = cal.selectedDate,
+            activePresetId = cal.activePresetId
         )
     }
 
@@ -198,6 +231,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _driveFiles,
         _driveFilesLoading,
         _showConflictDialog,
+        _conflictSummary,
         _showSetupSheet,
         _showDrivePicker,
         _xlsxPromptId
@@ -209,9 +243,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             driveFiles = arr[2] as List<DriveFileEntry>,
             driveFilesLoading = arr[3] as Boolean,
             showConflict = arr[4] as Boolean,
-            showSetup = arr[5] as Boolean,
-            showPicker = arr[6] as Boolean,
-            xlsxId = arr[7] as String?
+            conflictSummary = arr[5] as ConflictSummary?,
+            showSetup = arr[6] as Boolean,
+            showPicker = arr[7] as Boolean,
+            xlsxId = arr[8] as String?
         )
     }
 
@@ -265,13 +300,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         MainUiState(
             activeSection = meta.section,
             trackerViewMode = meta.viewMode,
+            calendarMode = meta.calendarMode,
+            calendarDateFilter = meta.calendarDateFilter,
+            selectedCalendarDate = meta.selectedCalendarDate,
             trackerDarkMode = base.prefs.trackerDarkMode,
             drive = effectiveDrive,
             allTasks = base.tasks,
             filteredTasks = filtered,
             kpis = kpis,
             filters = meta.filters,
-            filterPresets = base.prefs.filterPresets,
+            filterPresets = FilterPreset.BUILT_IN_PRESETS + base.prefs.filterPresets,
+            activePresetId = meta.activePresetId,
             choiceLists = base.prefs.choiceLists,
             selectedTaskIds = meta.selectedIds,
             trash = base.trash,
@@ -282,6 +321,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             canUndoTask = meta.undoRedo.first,
             canRedoTask = meta.undoRedo.second,
             showConflictDialog = dialogs.showConflict,
+            conflictSummary = dialogs.conflictSummary,
             showSetupSheet = dialogs.showSetup,
             showDrivePickerDialog = dialogs.showPicker,
             xlsxConversionPromptId = dialogs.xlsxId,
@@ -376,11 +416,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val total = tasks.size
         val done = tasks.count { TaskDateUtils.isDoneStatus(it.status) }
         val prog = tasks.count { TaskDateUtils.isInProgressStatus(it.status) }
+        val blocked = tasks.count { TaskDateUtils.isBlockedStatus(it.status) }
         val over = tasks.count { TaskDateUtils.isOverdue(it) }
         val dueSoon = tasks.filter { TaskDateUtils.isDueSoon(it) }
         val dueOver = dueSoon.count { TaskDateUtils.isOverdue(it) }
         val pct = if (total > 0) ((done.toDouble() / total) * 100.0).toInt() else null
-        return TaskKpis(total, done, prog, pct, over, dueSoon.size, dueOver)
+        return TaskKpis(total, done, prog, blocked, pct, over, dueSoon.size, dueOver)
     }
 
     private fun filterAndSortTasks(tasks: List<TaskItem>, f: TaskFilters): List<TaskItem> {
@@ -394,6 +435,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (f.fromDate.isNotEmpty() && (d.isEmpty() || d < f.fromDate)) return@filter false
             if (f.toDate.isNotEmpty() && (d.isEmpty() || d > f.toDate)) return@filter false
             if (f.dueSoonOnly && !TaskDateUtils.isDueSoon(t)) return@filter false
+            if (f.openOnly && TaskDateUtils.isDoneStatus(t.status)) return@filter false
+            if (f.overdueOnly && !TaskDateUtils.isOverdue(t)) return@filter false
             if (q.isNotEmpty()) {
                 val hay = listOf(
                     t.date, t.status, t.customer, t.project, t.ic,
@@ -430,10 +473,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateFilters(transform: (TaskFilters) -> TaskFilters) {
+        _activePresetId.value = ""
         _filters.update(transform)
     }
 
     fun clearFilters() {
+        _activePresetId.value = FilterPreset.ID_ALL
         _filters.value = TaskFilters(
             sortColumn = _filters.value.sortColumn,
             sortAscending = _filters.value.sortAscending
@@ -441,7 +486,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleDueSoonOnly() {
+        _activePresetId.value = ""
         _filters.update { it.copy(dueSoonOnly = !it.dueSoonOnly) }
+    }
+
+    fun toggleOpenOnly() {
+        _activePresetId.value = ""
+        _filters.update { it.copy(openOnly = !it.openOnly) }
+    }
+
+    fun toggleOverdueOnly() {
+        _activePresetId.value = ""
+        _filters.update { it.copy(overdueOnly = !it.overdueOnly) }
     }
 
     fun setSort(col: SortColumn) {
@@ -491,6 +547,101 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _trackerViewMode.value = mode
     }
 
+    fun setCalendarMode(mode: CalendarMode) {
+        _calendarMode.value = mode
+    }
+
+    fun setCalendarDateFilter(filter: CalendarDateFilter) {
+        _calendarDateFilter.value = filter
+    }
+
+    fun selectCalendarDate(iso: String) {
+        val norm = TaskDateUtils.normalizeIso(iso)
+        if (norm.isNotEmpty()) _selectedCalendarDate.value = norm
+    }
+
+    fun openDayInCalendar(iso: String) {
+        val norm = TaskDateUtils.normalizeIso(iso)
+        if (norm.isNotEmpty()) _selectedCalendarDate.value = norm
+        _calendarMode.value = CalendarMode.DAY
+    }
+
+    fun navigateCalendarPeriod(delta: Int) {
+        _selectedCalendarDate.update { cur ->
+            TaskDateUtils.shiftCalendarAnchor(cur, _calendarMode.value, delta)
+        }
+    }
+
+    fun jumpCalendarToToday() {
+        _selectedCalendarDate.value = TaskDateUtils.todayIso()
+    }
+
+    fun openTaskInTable(taskId: String) {
+        _trackerViewMode.value = TrackerViewMode.LIST
+        _pendingEditTaskId.value = taskId
+    }
+
+    fun addQuickPlanForDate(
+        dateIso: String,
+        title: String,
+        customer: String,
+        priority: String
+    ): TaskItem? {
+        val cleanTitle = title.trim()
+        if (cleanTitle.isEmpty()) {
+            emitToast("Enter a plan title to schedule it on this day", ToastKind.ERROR)
+            return null
+        }
+        val current = uiState.value.allTasks
+        pushTaskUndo(current)
+        val lists = currentPrefs.choiceLists
+        val plannedStatus = if ("Planned" in lists.statuses) "Planned" else lists.statuses.firstOrNull().orEmpty()
+        val effectiveDate = TaskDateUtils.normalizeIso(dateIso).ifEmpty { TaskDateUtils.todayIso() }
+        val newTask = TaskItem(
+            id = UUID.randomUUID().toString(),
+            date = effectiveDate,
+            followUp = effectiveDate,
+            status = plannedStatus,
+            customer = customer.trim(),
+            project = cleanTitle,
+            priority = priority.ifBlank { if ("Medium" in lists.priorities) "Medium" else lists.priorities.firstOrNull().orEmpty() },
+            sortOrder = current.size
+        )
+        commitTasksChange(current + newTask)
+        emitToast("Plan scheduled for $effectiveDate", ToastKind.SUCCESS)
+        return newTask
+    }
+
+    fun addTaskForDate(dateIso: String): TaskItem {
+        val current = uiState.value.allTasks
+        pushTaskUndo(current)
+        val lists = currentPrefs.choiceLists
+        val plannedStatus = if ("Planned" in lists.statuses) "Planned" else lists.statuses.firstOrNull().orEmpty()
+        val effectiveDate = TaskDateUtils.normalizeIso(dateIso).ifEmpty { TaskDateUtils.todayIso() }
+        val newTask = TaskItem(
+            id = UUID.randomUUID().toString(),
+            date = effectiveDate,
+            followUp = effectiveDate,
+            status = plannedStatus,
+            priority = if ("Medium" in lists.priorities) "Medium" else lists.priorities.firstOrNull().orEmpty(),
+            sortOrder = current.size
+        )
+        commitTasksChange(current + newTask)
+        return newTask
+    }
+
+    fun rescheduleCalendarItem(task: TaskItem, kind: CalendarItemKind, newDateIso: String) {
+        val norm = TaskDateUtils.normalizeIso(newDateIso)
+        if (norm.isEmpty()) return
+        val updated = when (kind) {
+            CalendarItemKind.PLAN -> task.copy(date = norm)
+            CalendarItemKind.FOLLOWUP -> task.copy(followUp = norm)
+            CalendarItemKind.BOTH -> task.copy(date = norm, followUp = norm)
+        }
+        updateTask(updated)
+        emitToast("Rescheduled to $norm", ToastKind.INFO)
+    }
+
     fun consumePendingEditTask() {
         _pendingEditTaskId.value = null
     }
@@ -511,16 +662,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             priority = f.priority,
             fromDate = f.fromDate,
             toDate = f.toDate,
-            dueSoonOnly = f.dueSoonOnly
+            dueSoonOnly = f.dueSoonOnly,
+            openOnly = f.openOnly,
+            overdueOnly = f.overdueOnly,
+            builtIn = false
         )
         viewModelScope.launch {
             val updated = currentPrefs.filterPresets.filterNot { it.name.equals(clean, ignoreCase = true) } + preset
             repo.prefs.saveFilterPresets(updated)
+            _activePresetId.value = preset.id
             emitToast("Saved filter preset \"$clean\"", ToastKind.SUCCESS)
         }
     }
 
     fun applyFilterPreset(preset: FilterPreset) {
+        _activePresetId.value = preset.id
         _filters.update { cur ->
             cur.copy(
                 search = preset.search,
@@ -530,16 +686,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 priority = preset.priority,
                 fromDate = preset.fromDate,
                 toDate = preset.toDate,
-                dueSoonOnly = preset.dueSoonOnly
+                dueSoonOnly = preset.dueSoonOnly,
+                openOnly = preset.openOnly,
+                overdueOnly = preset.overdueOnly
             )
         }
-        emitToast("Applied preset \"${preset.name}\"", ToastKind.INFO)
     }
 
     fun deleteFilterPreset(presetId: String) {
+        if (FilterPreset.BUILT_IN_PRESETS.any { it.id == presetId }) return
         viewModelScope.launch {
             val updated = currentPrefs.filterPresets.filterNot { it.id == presetId }
             repo.prefs.saveFilterPresets(updated)
+            if (_activePresetId.value == presetId) _activePresetId.value = ""
             emitToast("Filter preset removed", ToastKind.INFO)
         }
     }
@@ -780,16 +939,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun buildFilteredCsv(): String {
         val cols = listOf("Date", "Status", "Customer", "Project", "IC", "Description", "Deliverables", "Priority", "FollowUp")
-        fun escCsv(v: String): String =
-            if (v.any { it == ',' || it == '"' || it == '\n' }) "\"${v.replace("\"", "\"\"")}\"" else v
         val header = cols.joinToString(",")
         val body = uiState.value.filteredTasks.joinToString("\n") { t ->
             listOf(
                 t.date, t.status, t.customer, t.project, t.ic,
                 t.description, t.deliverables, t.priority, t.followUp
-            ).joinToString(",") { escCsv(it) }
+            ).joinToString(",") { TaskDateUtils.escapeCsvCell(it) }
         }
-        return "$header\n$body"
+        return "${TaskDateUtils.UTF8_BOM}$header\n$body"
     }
 
     // =========================================================================
@@ -1133,7 +1290,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }.onSuccess { outcome ->
                 when (outcome) {
-                    SaveTasksOutcome.ConflictDetected -> {
+                    is SaveTasksOutcome.ConflictDetected -> {
+                        pendingConflictBaseRows = outcome.baseRows
+                        pendingConflictRemoteRows = outcome.remoteRows
+                        _conflictSummary.value = TaskDateUtils.computeConflictSummary(
+                            baseRows = outcome.baseRows,
+                            remoteRows = outcome.remoteRows,
+                            localRows = outcome.localRows
+                        )
                         _showConflictDialog.value = true
                         _driveRuntime.update {
                             it.copy(isSyncing = false, syncLabel = "Paused — changed externally")
@@ -1176,6 +1340,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun resolveConflictReload() {
         _showConflictDialog.value = false
+        _conflictSummary.value = null
+        pendingConflictBaseRows = emptyList()
+        pendingConflictRemoteRows = emptyList()
         refreshFromDrive()
     }
 
@@ -1183,19 +1350,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _showConflictDialog.value = false
         val sheetId = currentPrefs.connectedSheetId
         if (sheetId.isBlank() || repo.oauth.accessToken == null) return
+        val cachedBase = pendingConflictBaseRows
+        val cachedRemote = pendingConflictRemoteRows
+        _conflictSummary.value = null
+        pendingConflictBaseRows = emptyList()
+        pendingConflictRemoteRows = emptyList()
         viewModelScope.launch {
             _driveRuntime.update { it.copy(isSyncing = true, syncLabel = "Merging…") }
             runCatching {
-                repo.drive.fetchRemoteTasks(
-                    sheetId = sheetId,
-                    taskTabTitle = currentPrefs.connectedTaskTabTitle,
-                    clientId = currentPrefs.oauthClientId,
-                    clientSecret = currentPrefs.oauthClientSecret
-                )
-            }.onSuccess { (remoteTasks, _) ->
+                val remoteRows = if (cachedRemote.isNotEmpty()) {
+                    cachedRemote
+                } else {
+                    repo.drive.fetchRemoteTasks(
+                        sheetId = sheetId,
+                        taskTabTitle = currentPrefs.connectedTaskTabTitle,
+                        clientId = currentPrefs.oauthClientId,
+                        clientSecret = currentPrefs.oauthClientSecret
+                    ).first.map { TaskDateUtils.taskToSheetRow(it) }
+                }
+                remoteRows
+            }.onSuccess { remoteRows ->
                 val localTasks = uiState.value.allTasks
                 pushTaskUndo(localTasks)
-                val merged = TaskDateUtils.mergeTasks(remoteTasks, localTasks)
+                val localRows = localTasks.map { TaskDateUtils.taskToSheetRow(it) }
+                val mergedRows = if (cachedBase.isNotEmpty()) {
+                    TaskDateUtils.mergeRowsThreeWay(cachedBase, remoteRows, localRows)
+                } else {
+                    val remoteTasks = remoteRows.mapIndexed { idx, row -> TaskDateUtils.sheetRowToTask(row, idx) }
+                    TaskDateUtils.mergeTasks(remoteTasks, localTasks).map { TaskDateUtils.taskToSheetRow(it) }
+                }
+                val merged = mergedRows.mapIndexed { idx, row -> TaskDateUtils.sheetRowToTask(row, idx) }
                 repo.saveTasksLocally(merged)
                 // Save merged result directly to Drive
                 val outcome = runCatching {
@@ -1231,11 +1415,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun resolveConflictOverwrite() {
         _showConflictDialog.value = false
+        _conflictSummary.value = null
+        pendingConflictBaseRows = emptyList()
+        pendingConflictRemoteRows = emptyList()
         saveToDrive(manual = true, forceOverwrite = true)
     }
 
     fun dismissConflictDialog() {
         _showConflictDialog.value = false
+        _conflictSummary.value = null
+        pendingConflictBaseRows = emptyList()
+        pendingConflictRemoteRows = emptyList()
     }
 
     fun attachDriveFileToTask(
@@ -1718,6 +1908,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val prefs: StoredAppPreferences
     )
 
+    private data class CalendarUiMeta(
+        val mode: CalendarMode,
+        val dateFilter: CalendarDateFilter,
+        val selectedDate: String,
+        val activePresetId: String
+    )
+
     private data class TrackerUiMeta(
         val section: MainSection,
         val viewMode: TrackerViewMode,
@@ -1725,7 +1922,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val selectedIds: Set<String>,
         val drive: DriveSyncState,
         val undoRedo: Pair<Boolean, Boolean>,
-        val pendingEditTaskId: String?
+        val pendingEditTaskId: String?,
+        val calendarMode: CalendarMode,
+        val calendarDateFilter: CalendarDateFilter,
+        val selectedCalendarDate: String,
+        val activePresetId: String
     )
 
     private data class DialogStates(
@@ -1734,6 +1935,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val driveFiles: List<DriveFileEntry>,
         val driveFilesLoading: Boolean,
         val showConflict: Boolean,
+        val conflictSummary: ConflictSummary?,
         val showSetup: Boolean,
         val showPicker: Boolean,
         val xlsxId: String?

@@ -345,7 +345,7 @@ private fun AppTopHeader(
                         color = Color.White.copy(alpha = 0.14f)
                     ) {
                         Text(
-                            text = "v1.3.0",
+                            text = "v2.1.0",
                             fontSize = 10.sp,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                         )

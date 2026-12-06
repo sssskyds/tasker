@@ -22,12 +22,15 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AttachFile
 import androidx.compose.material.icons.outlined.CalendarToday
+import androidx.compose.material.icons.outlined.CheckCircleOutline
 import androidx.compose.material.icons.outlined.Clear
 import androidx.compose.material.icons.outlined.Code
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.FormatBold
 import androidx.compose.material.icons.outlined.FormatItalic
 import androidx.compose.material.icons.outlined.FormatUnderlined
 import androidx.compose.material.icons.outlined.Link
+import androidx.compose.material.icons.outlined.Repeat
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -63,6 +66,7 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import com.example.model.ChoiceLists
+import com.example.model.TaskDateUtils
 import com.example.model.TaskItem
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.StatusBlueTextDark
@@ -81,7 +85,10 @@ fun TaskEditBottomSheet(
     isDriveConnected: Boolean,
     onDismiss: () -> Unit,
     onSave: (TaskItem) -> Unit,
-    onAttachFile: (taskId: String, fileName: String, mimeType: String, bytes: ByteArray, onUploaded: (String) -> Unit) -> Unit
+    onAttachFile: (taskId: String, fileName: String, mimeType: String, bytes: ByteArray, onUploaded: (String) -> Unit) -> Unit,
+    onMarkDone: ((TaskItem) -> Unit)? = null,
+    onRepeatWeekly: ((TaskItem) -> Unit)? = null,
+    onDeleteToTrash: ((TaskItem) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -234,6 +241,30 @@ fun TaskEditBottomSheet(
                     },
                     modifier = Modifier.weight(1f)
                 )
+            }
+
+            // Quick follow-up helpers (Same day / +7d / Clear)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                AssistChip(
+                    onClick = { followUp = TaskDateUtils.normalizeIso(date).ifEmpty { TaskDateUtils.todayIso() } },
+                    label = { Text("Follow-up: Same day") }
+                )
+                AssistChip(
+                    onClick = {
+                        val base = TaskDateUtils.normalizeIso(date).ifEmpty { TaskDateUtils.todayIso() }
+                        followUp = TaskDateUtils.addDaysIso(base, 7)
+                    },
+                    label = { Text("Follow-up: +7d") }
+                )
+                if (followUp.isNotEmpty()) {
+                    AssistChip(
+                        onClick = { followUp = "" },
+                        label = { Text("Clear Follow-up") }
+                    )
+                }
             }
 
             Row(
@@ -403,6 +434,46 @@ fun TaskEditBottomSheet(
                                 style = MaterialTheme.typography.bodySmall
                             )
                         }
+                    }
+                }
+            }
+
+            // Quick Actions Footer (Mark Done / +7d Repeat / Trash)
+            if (onMarkDone != null || onRepeatWeekly != null || onDeleteToTrash != null) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (onMarkDone != null && !TaskDateUtils.isDoneStatus(status)) {
+                        AssistChip(
+                            onClick = {
+                                onMarkDone(task)
+                                onDismiss()
+                            },
+                            label = { Text("Mark Done") },
+                            leadingIcon = { Icon(Icons.Outlined.CheckCircleOutline, null, modifier = Modifier.size(16.dp)) }
+                        )
+                    }
+                    if (onRepeatWeekly != null) {
+                        AssistChip(
+                            onClick = {
+                                onRepeatWeekly(task)
+                                onDismiss()
+                            },
+                            label = { Text("+7d Repeat") },
+                            leadingIcon = { Icon(Icons.Outlined.Repeat, null, modifier = Modifier.size(16.dp)) }
+                        )
+                    }
+                    if (onDeleteToTrash != null) {
+                        AssistChip(
+                            onClick = {
+                                onDeleteToTrash(task)
+                                onDismiss()
+                            },
+                            label = { Text("Trash") },
+                            leadingIcon = { Icon(Icons.Outlined.DeleteOutline, null, modifier = Modifier.size(16.dp)) }
+                        )
                     }
                 }
             }
