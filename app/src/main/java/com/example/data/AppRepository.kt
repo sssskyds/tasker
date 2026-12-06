@@ -128,11 +128,10 @@ class AppRepository(
     }
 
     fun demoSampleTasks(): Pair<List<TaskItem>, ChoiceLists> {
-        val today = com.example.model.TaskDateUtils.todayIso()
         val demoTasks = listOf(
             TaskItem(
                 id = "demo_1",
-                date = com.example.model.TaskDateUtils.addDaysIso(today, -2),
+                date = "2026-07-23",
                 status = "In Progress",
                 customer = "Valeo",
                 project = "Rear lamp RCL",
@@ -140,60 +139,34 @@ class AppRepository(
                 description = "Debug **LIN communication drop** during thermal cycling. Test report shared at https://drive.google.com/file/d/demo123 — follow up with hardware team.",
                 deliverables = "Test report: https://drive.google.com/file/d/demo123\nSchematic review notes — mail to fae-support@elmos.com",
                 priority = "High",
-                followUp = com.example.model.TaskDateUtils.addDaysIso(today, -1),
+                followUp = "2026-07-27",
                 sortOrder = 0
             ),
             TaskItem(
                 id = "demo_2",
-                date = today,
-                status = "Planned",
-                customer = "Mahindra",
-                project = "Ultrasonic park assist",
-                ic = "E523.52",
-                description = "Prepare __demo board__ and bench script for customer review.",
-                deliverables = "Bench checklist + waveform captures",
-                priority = "High",
-                followUp = today,
-                sortOrder = 1
-            ),
-            TaskItem(
-                id = "demo_3",
-                date = com.example.model.TaskDateUtils.addDaysIso(today, 1),
-                status = "Blocked",
-                customer = "Uno Minda",
-                project = "CAN transceiver EMC",
-                ic = "Pico 2W",
-                description = "Waiting on updated **EMC chamber slot** and revised harness from supplier.",
-                deliverables = "Pre-compliance notes — mail to emc-lab@example.com",
-                priority = "High",
-                followUp = com.example.model.TaskDateUtils.addDaysIso(today, 3),
-                sortOrder = 2
-            ),
-            TaskItem(
-                id = "demo_4",
-                date = com.example.model.TaskDateUtils.addDaysIso(today, -3),
+                date = "2026-07-22",
                 status = "Done",
                 customer = "Lumax",
                 project = "DRL dimming",
                 ic = "E524.33",
-                description = "Shared updated *dimming curve* config and verified PWM stability.",
+                description = "Shared updated *dimming curve* config.",
                 deliverables = "Config file v2 + app note www.elmos.com/e52433-appnote",
                 priority = "Medium",
-                followUp = com.example.model.TaskDateUtils.addDaysIso(today, 10),
-                sortOrder = 3
+                followUp = "",
+                sortOrder = 1
             ),
             TaskItem(
-                id = "demo_5",
-                date = com.example.model.TaskDateUtils.addDaysIso(today, 4),
-                status = "On Hold",
-                customer = "Varroc",
-                project = "Matrix LED calibration",
-                ic = "E522.59",
-                description = "Paused pending optical fixture delivery from tooling vendor.",
+                id = "demo_3",
+                date = "2026-07-21",
+                status = "Planned",
+                customer = "Mahindra",
+                project = "Ultrasonic park assist",
+                ic = "E523.52",
+                description = "Prepare __demo board__ for customer visit.",
                 deliverables = "",
-                priority = "Low",
-                followUp = "",
-                sortOrder = 4
+                priority = "High",
+                followUp = "2026-07-29",
+                sortOrder = 2
             )
         )
         val demoLists = ChoiceLists(

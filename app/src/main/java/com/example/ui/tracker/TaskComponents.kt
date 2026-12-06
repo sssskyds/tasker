@@ -98,14 +98,10 @@ fun KpiCard(
     label: String,
     value: String,
     isWarning: Boolean = false,
-    valueColor: Color? = null,
-    onClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     Surface(
-        modifier = modifier
-            .clip(RoundedCornerShape(14.dp))
-            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
+        modifier = modifier,
         shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.surface,
         border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
@@ -125,7 +121,7 @@ fun KpiCard(
             Text(
                 text = value,
                 style = MaterialTheme.typography.headlineSmall.copy(fontSize = 22.sp),
-                color = valueColor ?: if (isWarning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                color = if (isWarning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
             )
         }
     }

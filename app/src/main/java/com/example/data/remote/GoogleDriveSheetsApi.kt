@@ -58,11 +58,7 @@ sealed class SaveTasksOutcome {
         val warning: String? = null
     ) : SaveTasksOutcome()
 
-    data class ConflictDetected(
-        val remoteRows: List<List<String>>,
-        val baseRows: List<List<String>>,
-        val localRows: List<List<String>>
-    ) : SaveTasksOutcome()
+    data object ConflictDetected : SaveTasksOutcome()
 }
 
 class GoogleApiException(message: String, val httpCode: Int = 0) : Exception(message)
@@ -465,20 +461,7 @@ class GoogleDriveSheetsApi(
             if (currentRemote != null) {
                 val currentRemoteJson = json.encodeToString(currentRemote)
                 if (currentRemoteJson != lastSheetValuesJson) {
-                    val baseRows = runCatching {
-                        json.decodeFromString<List<List<String>>>(lastSheetValuesJson)
-                    }.getOrDefault(emptyList())
-                    val localRows = tasks.sortedBy { it.date.ifBlank { "9999-99-99" } }.map { t ->
-                        listOf(
-                            t.date, t.status, t.customer, t.project, t.ic,
-                            t.description, t.deliverables, t.priority, t.followUp
-                        )
-                    }
-                    return SaveTasksOutcome.ConflictDetected(
-                        remoteRows = currentRemote,
-                        baseRows = baseRows,
-                        localRows = localRows
-                    )
+                    return SaveTasksOutcome.ConflictDetected
                 }
             }
         }

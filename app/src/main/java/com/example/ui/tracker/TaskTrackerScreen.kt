@@ -30,7 +30,6 @@ import androidx.compose.material.icons.automirrored.outlined.Undo
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Alarm
 import androidx.compose.material.icons.outlined.BookmarkAdd
-import androidx.compose.material.icons.outlined.CalendarMonth
 import androidx.compose.material.icons.outlined.CalendarToday
 import androidx.compose.material.icons.outlined.Clear
 import androidx.compose.material.icons.outlined.Close
@@ -87,7 +86,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import com.example.R
-import com.example.model.FilterPreset
 import com.example.model.SortColumn
 import com.example.model.TaskDateUtils
 import com.example.model.TaskItem
@@ -96,10 +94,6 @@ import com.example.ui.theme.StatusAmberBgDark
 import com.example.ui.theme.StatusAmberBgLight
 import com.example.ui.theme.StatusAmberTextDark
 import com.example.ui.theme.StatusAmberTextLight
-import com.example.ui.theme.StatusGreenTextDark
-import com.example.ui.theme.StatusGreenTextLight
-import com.example.ui.theme.StatusRedTextDark
-import com.example.ui.theme.StatusRedTextLight
 import com.example.viewmodel.MainUiState
 import com.example.viewmodel.MainViewModel
 import java.io.File
@@ -196,7 +190,7 @@ fun TaskTrackerScreen(
                 }
             }
 
-            // KPI Row (clickable, matching web v2.1.0 + Blocked card)
+            // KPI Row
             item {
                 Row(
                     modifier = Modifier
@@ -204,46 +198,15 @@ fun TaskTrackerScreen(
                         .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
+                    KpiCard("Total tasks", state.kpis.total.toString(), modifier = Modifier.width(118.dp))
+                    KpiCard("Done", state.kpis.done.toString(), modifier = Modifier.width(96.dp))
+                    KpiCard("In progress", state.kpis.inProgress.toString(), modifier = Modifier.width(114.dp))
+                    KpiCard("% done", state.kpis.percentDone?.let { "$it%" } ?: "–", modifier = Modifier.width(96.dp))
                     KpiCard(
-                        label = "Total tasks",
-                        value = state.kpis.total.toString(),
-                        onClick = { viewModel.applyFilterPreset(FilterPreset.BUILT_IN_PRESETS[0]) },
-                        modifier = Modifier.width(114.dp)
-                    )
-                    KpiCard(
-                        label = "Done",
-                        value = state.kpis.done.toString(),
-                        valueColor = if (dark) StatusGreenTextDark else StatusGreenTextLight,
-                        onClick = { viewModel.updateFilters { it.copy(status = "Done", openOnly = false, overdueOnly = false, dueSoonOnly = false) } },
-                        modifier = Modifier.width(92.dp)
-                    )
-                    KpiCard(
-                        label = "In progress",
-                        value = state.kpis.inProgress.toString(),
-                        valueColor = if (dark) StatusAmberTextDark else StatusAmberTextLight,
-                        onClick = { viewModel.updateFilters { it.copy(status = "In Progress", openOnly = false, overdueOnly = false, dueSoonOnly = false) } },
-                        modifier = Modifier.width(110.dp)
-                    )
-                    KpiCard(
-                        label = "Blocked",
-                        value = state.kpis.blocked.toString(),
-                        isWarning = state.kpis.blocked > 0,
-                        valueColor = if (state.kpis.blocked > 0) (if (dark) StatusRedTextDark else StatusRedTextLight) else null,
-                        onClick = { viewModel.updateFilters { it.copy(status = "Blocked", openOnly = false, overdueOnly = false, dueSoonOnly = false) } },
-                        modifier = Modifier.width(96.dp)
-                    )
-                    KpiCard(
-                        label = "Completion",
-                        value = state.kpis.percentDone?.let { "$it%" } ?: "–",
-                        onClick = { viewModel.applyFilterPreset(FilterPreset.BUILT_IN_PRESETS[1]) },
-                        modifier = Modifier.width(106.dp)
-                    )
-                    KpiCard(
-                        label = "Overdue",
-                        value = state.kpis.overdue.toString(),
+                        "Overdue",
+                        state.kpis.overdue.toString(),
                         isWarning = state.kpis.overdue > 0,
-                        onClick = { viewModel.applyFilterPreset(FilterPreset.BUILT_IN_PRESETS[4]) },
-                        modifier = Modifier.width(98.dp)
+                        modifier = Modifier.width(104.dp)
                     )
                 }
             }
@@ -352,7 +315,7 @@ fun TaskTrackerScreen(
                             )
                         }
 
-                        // View Switcher (Calendar | Tasks | Board | Timeline)
+                        // View Switcher (List | Board | Timeline)
                         SingleChoiceSegmentedButtonRow(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -368,15 +331,14 @@ fun TaskTrackerScreen(
                                     ),
                                     icon = {
                                         val ic = when (mode) {
-                                            TrackerViewMode.CALENDAR -> Icons.Outlined.CalendarMonth
                                             TrackerViewMode.LIST -> Icons.Outlined.ViewList
                                             TrackerViewMode.BOARD -> Icons.Outlined.ViewKanban
                                             TrackerViewMode.TIMELINE -> Icons.Outlined.Timeline
                                         }
-                                        Icon(ic, contentDescription = null, modifier = Modifier.size(15.dp))
+                                        Icon(ic, contentDescription = null, modifier = Modifier.size(16.dp))
                                     }
                                 ) {
-                                    Text(mode.label, maxLines = 1)
+                                    Text(mode.label)
                                 }
                             }
                         }
@@ -547,21 +509,6 @@ fun TaskTrackerScreen(
                                         modifier = Modifier.weight(1f)
                                     )
                                 }
-                                // Open Only / Overdue Only quick toggles
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    FilterChip(
-                                        selected = state.filters.openOnly,
-                                        onClick = { viewModel.toggleOpenOnly() },
-                                        label = { Text("Open only") },
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    FilterChip(
-                                        selected = state.filters.overdueOnly,
-                                        onClick = { viewModel.toggleOverdueOnly() },
-                                        label = { Text("Overdue only") },
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                }
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -576,7 +523,7 @@ fun TaskTrackerScreen(
                                         TextButton(onClick = { showSavePresetDialog = true }) {
                                             Icon(Icons.Outlined.BookmarkAdd, null, modifier = Modifier.size(16.dp))
                                             Spacer(Modifier.width(4.dp))
-                                            Text("Save view")
+                                            Text("Save preset")
                                         }
                                         TextButton(onClick = { viewModel.toggleSelectAllFiltered() }) {
                                             Text("Select all")
@@ -589,7 +536,7 @@ fun TaskTrackerScreen(
                             }
                         }
 
-                        // Built-in + Saved Filter Presets strip (matching web v2.1.0)
+                        // Saved Filter Presets strip
                         if (state.filterPresets.isNotEmpty()) {
                             Row(
                                 modifier = Modifier
@@ -598,23 +545,24 @@ fun TaskTrackerScreen(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
+                                Text(
+                                    text = "Presets:",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                                 state.filterPresets.forEach { preset ->
-                                    val isSelected = state.activePresetId == preset.id
-                                    FilterChip(
-                                        selected = isSelected,
+                                    AssistChip(
                                         onClick = { viewModel.applyFilterPreset(preset) },
                                         label = { Text(preset.name) },
-                                        trailingIcon = if (!preset.builtIn) {
-                                            {
-                                                Icon(
-                                                    Icons.Outlined.Close,
-                                                    contentDescription = "Delete preset ${preset.name}",
-                                                    modifier = Modifier
-                                                        .size(15.dp)
-                                                        .clickable { viewModel.deleteFilterPreset(preset.id) }
-                                                )
-                                            }
-                                        } else null
+                                        trailingIcon = {
+                                            Icon(
+                                                Icons.Outlined.Close,
+                                                contentDescription = "Delete preset ${preset.name}",
+                                                modifier = Modifier
+                                                    .size(15.dp)
+                                                    .clickable { viewModel.deleteFilterPreset(preset.id) }
+                                            )
+                                        }
                                     )
                                 }
                             }
@@ -678,7 +626,7 @@ fun TaskTrackerScreen(
                         }
                     }
                 }
-            } else if (state.filteredTasks.isEmpty() && state.trackerViewMode != TrackerViewMode.CALENDAR) {
+            } else if (state.filteredTasks.isEmpty()) {
                 item {
                     Surface(
                         shape = RoundedCornerShape(14.dp),
@@ -699,34 +647,6 @@ fun TaskTrackerScreen(
                 }
             } else {
                 when (state.trackerViewMode) {
-                    TrackerViewMode.CALENDAR -> {
-                        item {
-                            CalendarPlannerView(
-                                tasks = state.filteredTasks,
-                                choiceLists = state.choiceLists,
-                                calendarMode = state.calendarMode,
-                                dateFilter = state.calendarDateFilter,
-                                selectedDateIso = state.selectedCalendarDate,
-                                darkTheme = dark,
-                                onModeChange = { viewModel.setCalendarMode(it) },
-                                onDateFilterChange = { viewModel.setCalendarDateFilter(it) },
-                                onSelectDate = { viewModel.selectCalendarDate(it) },
-                                onOpenDayView = { viewModel.openDayInCalendar(it) },
-                                onNavigatePeriod = { viewModel.navigateCalendarPeriod(it) },
-                                onJumpToday = { viewModel.jumpCalendarToToday() },
-                                onCreatePlanForDate = { iso -> editingTask = viewModel.addTaskForDate(iso) },
-                                onQuickAddPlan = { iso, title, customer, priority ->
-                                    viewModel.addQuickPlanForDate(iso, title, customer, priority)
-                                },
-                                onEditTask = { editingTask = it },
-                                onMarkDone = { viewModel.markTaskDone(it) },
-                                onRescheduleEntry = { task, kind, newIso ->
-                                    viewModel.rescheduleCalendarItem(task, kind, newIso)
-                                },
-                                onRepeatWeekly = { viewModel.completeAndRepeatWeekly(it) }
-                            )
-                        }
-                    }
                     TrackerViewMode.LIST -> {
                         items(state.filteredTasks, key = { it.id }) { task ->
                             TaskItemCard(
@@ -787,10 +707,7 @@ fun TaskTrackerScreen(
             onSave = { updated -> viewModel.updateTask(updated) },
             onAttachFile = { id, name, mime, bytes, onUploaded ->
                 viewModel.attachDriveFileToTask(id, name, mime, bytes, onUploaded)
-            },
-            onMarkDone = { viewModel.markTaskDone(it) },
-            onRepeatWeekly = { viewModel.completeAndRepeatWeekly(it) },
-            onDeleteToTrash = { viewModel.deleteTaskToTrash(it) }
+            }
         )
     }
 
@@ -849,53 +766,14 @@ fun TaskTrackerScreen(
     }
 
     if (state.showConflictDialog) {
-        val summary = state.conflictSummary
         AlertDialog(
             onDismissRequest = { viewModel.dismissConflictDialog() },
-            title = { Text("External Changes Detected in Drive") },
+            title = { Text("Sheet changed externally") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "Your spreadsheet changed in Google Drive since it was loaded (another tab, device, or collaborator). Choose how to reconcile:"
+                        "This sheet changed in Google Drive since you loaded it (another tab, device, or person). How would you like to resolve it?"
                     )
-                    if (summary != null) {
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(10.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Text(
-                                    text = "Local edits: ${summary.modifiedLocal.size} changed/added",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                summary.modifiedLocal.take(3).forEach { row ->
-                                    Text(
-                                        text = "• ${row.getOrElse(0) { "—" }} · ${row.getOrElse(3) { row.getOrElse(5) { "(empty)" } }}",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        maxLines = 1
-                                    )
-                                }
-                                Text(
-                                    text = "Drive changes: ${summary.addedRemote.size} added, ${summary.removedRemote.size} removed",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.padding(top = 4.dp)
-                                )
-                                summary.addedRemote.take(3).forEach { row ->
-                                    Text(
-                                        text = "• ${row.getOrElse(0) { "—" }} · ${row.getOrElse(3) { row.getOrElse(5) { "(empty)" } }}",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        maxLines = 1
-                                    )
-                                }
-                            }
-                        }
-                    }
                     Button(
                         onClick = { viewModel.resolveConflictMerge() },
                         modifier = Modifier.fillMaxWidth()
@@ -906,7 +784,7 @@ fun TaskTrackerScreen(
                         onClick = { viewModel.resolveConflictReload() },
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Load Drive Version (Discard local)")
+                        Text("Reload from Drive (Discard local)")
                     }
                     OutlinedButton(
                         onClick = { viewModel.resolveConflictOverwrite() },
