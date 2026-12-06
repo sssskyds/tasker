@@ -32,7 +32,7 @@ class AppContainer(context: Context) {
     val httpClient = OkHttpClient()
     val database = AppDatabase.getInstance(context)
     val preferences = PreferencesRepository(context, json)
-    val oauthManager = GoogleOAuthManager(httpClient, json)
+    val oauthManager = GoogleOAuthManager(context, httpClient, json)
     val driveApi = GoogleDriveSheetsApi(oauthManager, httpClient, json)
     val repository = AppRepository(database, preferences, oauthManager, driveApi, json)
 }

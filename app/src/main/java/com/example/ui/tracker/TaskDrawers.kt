@@ -1,5 +1,6 @@
 package com.example.ui.tracker
 
+import android.widget.Toast
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -16,7 +17,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.CloudDownload
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Restore
@@ -26,8 +30,10 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -43,12 +49,17 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.data.remote.DriveFileEntry
 import com.example.data.remote.GoogleOAuthManager
 import com.example.model.ChoiceLists
+import com.example.model.OAuthFlowMode
 import com.example.model.TrashedTask
 import com.example.model.VersionSnapshot
 import com.example.ui.theme.JetBrainsMonoFamily
@@ -394,21 +405,41 @@ fun TrashBottomSheet(
 @Composable
 fun GoogleSetupAndConnectSheet(
     currentClientId: String,
+    currentClientSecret: String,
+    currentFlowMode: OAuthFlowMode,
     currentSheetId: String,
+    userEmail: String,
     isSignedIn: Boolean,
+    isSigningIn: Boolean,
     onDismiss: () -> Unit,
-    onSaveClientId: (String) -> Unit,
-    onLaunchSignIn: () -> Unit,
+    onSaveOAuthConfig: (clientId: String, clientSecret: String, mode: OAuthFlowMode) -> Unit,
+    onLaunchSignIn: (clientId: String, clientSecret: String, mode: OAuthFlowMode) -> Unit,
+    onCancelSignIn: () -> Unit,
     onApplyManualToken: (String) -> Unit,
     onSignOut: () -> Unit,
     onConnectSheetUrl: (String) -> Unit,
-    onOpenDrivePicker: () -> Unit
+    onOpenDrivePicker: () -> Unit,
+    onCreateNewSheet: (String) -> Unit
 ) {
+    val context = LocalContext.current
+    @Suppress("DEPRECATION")
+    val clipboard = LocalClipboardManager.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
     var clientIdInput by remember(currentClientId) { mutableStateOf(currentClientId) }
+    var clientSecretInput by remember(currentClientSecret) { mutableStateOf(currentClientSecret) }
+    var flowMode by remember(currentFlowMode) { mutableStateOf(currentFlowMode) }
     var sheetUrlInput by remember(currentSheetId) { mutableStateOf(currentSheetId) }
     var manualTokenInput by remember { mutableStateOf("") }
     var showTokenInput by remember { mutableStateOf(false) }
+    var showCreateSheetDialog by remember { mutableStateOf(false) }
+
+    val sha1 = remember(context) { GoogleOAuthManager.getAppSigningSha1(context) }
+
+    fun copyValue(label: String, value: String) {
+        clipboard.setText(AnnotatedString(value))
+        Toast.makeText(context, "$label copied", Toast.LENGTH_SHORT).show()
+    }
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(
@@ -420,19 +451,80 @@ fun GoogleSetupAndConnectSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text("Google Drive & Sheets Sync Setup", style = MaterialTheme.typography.titleLarge)
-            Text(
-                "Connect directly to your own Google Drive & Google Sheets (no backend server). Enable Google Sheets API & Google Drive API in console.cloud.google.com, create an OAuth Client ID (Android or iOS/Custom URI), and register redirect URI:",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Surface(
-                shape = RoundedCornerShape(8.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant
+
+            if (isSignedIn) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            Icons.Outlined.CheckCircle,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = if (userEmail.isNotBlank()) "Signed in as $userEmail" else "Signed in to Google",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    }
+                }
+            }
+
+            // OAuth Client Type Selector
+            Text("OAuth Client Type", style = MaterialTheme.typography.labelLarge)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                FilterChip(
+                    selected = flowMode == OAuthFlowMode.ANDROID_CUSTOM_URI,
+                    onClick = { flowMode = OAuthFlowMode.ANDROID_CUSTOM_URI },
+                    label = { Text("Android Client") },
+                    modifier = Modifier.weight(1f)
+                )
+                FilterChip(
+                    selected = flowMode == OAuthFlowMode.LOOPBACK_LOCALHOST,
+                    onClick = { flowMode = OAuthFlowMode.LOOPBACK_LOCALHOST },
+                    label = { Text("Desktop Client") },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            if (flowMode == OAuthFlowMode.ANDROID_CUSTOM_URI) {
                 Text(
-                    text = GoogleOAuthManager.REDIRECT_URI,
-                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFamily),
-                    modifier = Modifier.padding(10.dp)
+                    "In Google Cloud Console → Credentials → Create OAuth client ID (Android), enable Google Sheets API & Google Drive API, and enter this Package Name + SHA-1 fingerprint (no client secret needed):",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                CopyableConfigRow(
+                    label = "Package Name",
+                    value = GoogleOAuthManager.APP_PACKAGE_SCHEME,
+                    onCopy = { copyValue("Package Name", GoogleOAuthManager.APP_PACKAGE_SCHEME) }
+                )
+                CopyableConfigRow(
+                    label = "SHA-1 Fingerprint",
+                    value = sha1,
+                    onCopy = { copyValue("SHA-1", sha1) }
+                )
+                CopyableConfigRow(
+                    label = "Redirect URI (Custom URI Scheme)",
+                    value = GoogleOAuthManager.REDIRECT_URI,
+                    onCopy = { copyValue("Redirect URI", GoogleOAuthManager.REDIRECT_URI) }
+                )
+            } else {
+                Text(
+                    "Use a Google Cloud Desktop OAuth Client ID. The app automatically opens a temporary http://127.0.0.1 loopback listener during sign-in (works even without configuring SHA-1).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
 
@@ -444,19 +536,44 @@ fun GoogleSetupAndConnectSheet(
                 modifier = Modifier.fillMaxWidth().testTag("oauth_client_id_input")
             )
 
+            if (flowMode == OAuthFlowMode.LOOPBACK_LOCALHOST) {
+                OutlinedTextField(
+                    value = clientSecretInput,
+                    onValueChange = { clientSecretInput = it },
+                    label = { Text("Client Secret (required for Google Desktop clients)") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("oauth_client_secret_input")
+                )
+            }
+
+            if (isSigningIn) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                    Text(
+                        "Waiting for Google sign-in in browser…",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = onCancelSignIn) { Text("Cancel") }
+                }
+            }
+
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = { onSaveClientId(clientIdInput) },
+                OutlinedButton(
+                    onClick = { onSaveOAuthConfig(clientIdInput, clientSecretInput, flowMode) },
                     modifier = Modifier.weight(1f)
                 ) {
-                    Text("Save Client ID")
+                    Text("Save Config")
                 }
                 if (!isSignedIn) {
                     Button(
-                        onClick = {
-                            if (clientIdInput.trim() != currentClientId) onSaveClientId(clientIdInput)
-                            onLaunchSignIn()
-                        },
+                        onClick = { onLaunchSignIn(clientIdInput, clientSecretInput, flowMode) },
+                        enabled = !isSigningIn,
                         modifier = Modifier.weight(1f)
                     ) {
                         Text("Sign in with Google")
@@ -489,7 +606,7 @@ fun GoogleSetupAndConnectSheet(
 
             HorizontalDivider()
 
-            Text("Connect Spreadsheet", style = MaterialTheme.typography.titleMedium)
+            Text("Connect or Create Spreadsheet", style = MaterialTheme.typography.titleMedium)
             OutlinedTextField(
                 value = sheetUrlInput,
                 onValueChange = { sheetUrlInput = it },
@@ -516,8 +633,94 @@ fun GoogleSetupAndConnectSheet(
                     Text("Browse Drive")
                 }
             }
+            OutlinedButton(
+                onClick = { showCreateSheetDialog = true },
+                enabled = isSignedIn,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Outlined.Add, null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Create New Tracker Sheet in Drive")
+            }
         }
     }
+
+    if (showCreateSheetDialog) {
+        CreateSheetNameDialog(
+            onDismiss = { showCreateSheetDialog = false },
+            onCreate = { title ->
+                showCreateSheetDialog = false
+                onCreateNewSheet(title)
+            }
+        )
+    }
+}
+
+@Composable
+private fun CopyableConfigRow(
+    label: String,
+    value: String,
+    onCopy: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = value,
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFamily)
+                )
+            }
+            IconButton(onClick = onCopy, modifier = Modifier.size(34.dp)) {
+                Icon(Icons.Outlined.ContentCopy, contentDescription = "Copy $label", modifier = Modifier.size(16.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun CreateSheetNameDialog(
+    onDismiss: () -> Unit,
+    onCreate: (String) -> Unit
+) {
+    var title by remember { mutableStateOf("Daily Task Tracker") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Create New Tracker Sheet") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "Creates a ready-to-use Google Sheet in your Drive with Task Log, Lists, and Notes tabs.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    label = { Text("Spreadsheet title") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onCreate(title) }) { Text("Create & Connect") }
+        },
+        dismissButton = {
+            OutlinedButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
 }
 
 @Composable
@@ -526,8 +729,11 @@ fun DrivePickerDialog(
     isLoading: Boolean,
     onDismiss: () -> Unit,
     onRefresh: () -> Unit,
-    onSelectFile: (DriveFileEntry) -> Unit
+    onSelectFile: (DriveFileEntry) -> Unit,
+    onCreateNewSheet: (String) -> Unit
 ) {
+    var showCreateDialog by remember { mutableStateOf(false) }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
@@ -541,42 +747,57 @@ fun DrivePickerDialog(
             }
         },
         text = {
-            if (isLoading) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(24.dp),
-                    horizontalArrangement = Arrangement.Center
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedButton(
+                    onClick = { showCreateDialog = true },
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    CircularProgressIndicator()
+                    Icon(Icons.Outlined.Add, null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Create New Tracker Sheet")
                 }
-            } else if (files.isEmpty()) {
-                Text("No Google Sheets or .xlsx files found in Drive.")
-            } else {
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth().height(320.dp)
-                ) {
-                    items(files, key = { it.id }) { f ->
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onSelectFile(f) }
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+
+                if (isLoading) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(24.dp),
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        CircularProgressIndicator()
+                    }
+                } else if (files.isEmpty()) {
+                    Text(
+                        "No Google Sheets or .xlsx files found in Drive. Tap \"Create New Tracker Sheet\" above to create one.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth().height(300.dp)
+                    ) {
+                        items(files, key = { it.id }) { f ->
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onSelectFile(f) }
                             ) {
-                                Icon(Icons.Outlined.Description, null, tint = MaterialTheme.colorScheme.primary)
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(f.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                                    val isXlsx = f.mimeType.contains("spreadsheetml")
-                                    Text(
-                                        text = if (isXlsx) "Excel (.xlsx) — will convert on connect" else "Google Sheets",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Icon(Icons.Outlined.Description, null, tint = MaterialTheme.colorScheme.primary)
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(f.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                        val isXlsx = f.mimeType.contains("spreadsheetml")
+                                        Text(
+                                            text = if (isXlsx) "Excel (.xlsx) — will convert on connect" else "Google Sheets",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -588,4 +809,14 @@ fun DrivePickerDialog(
             TextButton(onClick = onDismiss) { Text("Close") }
         }
     )
+
+    if (showCreateDialog) {
+        CreateSheetNameDialog(
+            onDismiss = { showCreateDialog = false },
+            onCreate = { title ->
+                showCreateDialog = false
+                onCreateNewSheet(title)
+            }
+        )
+    }
 }

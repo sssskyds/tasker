@@ -32,6 +32,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Redo
 import androidx.compose.material.icons.automirrored.outlined.Undo
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.AddTask
 import androidx.compose.material.icons.outlined.BarChart
 import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.Close
@@ -249,6 +250,12 @@ fun NovaPadScreen(
                 clipboard.setText(AnnotatedString(tfv.text))
                 onShowMessage("Copied to clipboard")
             },
+            NovaCommandItem("createTask", "Create task from note", "File") {
+                val (a, b) = selectionRange()
+                val body = tfv.text.substring(a, b).ifBlank { tfv.text }
+                val title = activeTab?.name ?: "NovaPad Note"
+                viewModel.createTaskFromNovaNote(title, body)
+            },
             NovaCommandItem("clearDoc", "Clear document", "File") {
                 tfv = TextFieldValue("", TextRange(0))
                 viewModel.updateNovaContent("")
@@ -418,6 +425,14 @@ fun NovaPadScreen(
                     }
                     IconButton(onClick = { viewModel.cycleNovaTheme(sysDark) }) {
                         Icon(Icons.Outlined.DarkMode, contentDescription = "Switch NovaPad theme", tint = palette.text)
+                    }
+                    IconButton(onClick = {
+                        val (a, b) = selectionRange()
+                        val body = tfv.text.substring(a, b).ifBlank { tfv.text }
+                        val title = activeTab?.name ?: "NovaPad Note"
+                        viewModel.createTaskFromNovaNote(title, body)
+                    }) {
+                        Icon(Icons.Outlined.AddTask, contentDescription = "Create task from note", tint = palette.accentText)
                     }
                     IconButton(onClick = { showSettings = true }) {
                         Icon(Icons.Outlined.Settings, contentDescription = "NovaPad settings", tint = palette.text)

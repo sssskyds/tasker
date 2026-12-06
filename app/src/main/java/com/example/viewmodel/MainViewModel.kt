@@ -9,19 +9,23 @@ import com.example.data.AppContainer
 import com.example.data.local.StoredAppPreferences
 import com.example.data.remote.DriveFileEntry
 import com.example.data.remote.GoogleApiException
+import com.example.data.remote.OAuthSignInResult
 import com.example.data.remote.SaveTasksOutcome
 import com.example.model.ChoiceLists
 import com.example.model.DriveSyncState
+import com.example.model.FilterPreset
 import com.example.model.MainSection
 import com.example.model.NovaDocumentStats
 import com.example.model.NovaLanguage
 import com.example.model.NovaSettings
 import com.example.model.NovaTab
 import com.example.model.NovaTheme
+import com.example.model.OAuthFlowMode
 import com.example.model.SortColumn
 import com.example.model.TaskDateUtils
 import com.example.model.TaskFilters
 import com.example.model.TaskItem
+import com.example.model.TrackerViewMode
 import com.example.model.TrashedTask
 import com.example.model.VersionSnapshot
 import com.example.util.FindMatch
@@ -71,12 +75,14 @@ data class NovaFindState(
 
 data class MainUiState(
     val activeSection: MainSection = MainSection.TRACKER,
+    val trackerViewMode: TrackerViewMode = TrackerViewMode.LIST,
     val trackerDarkMode: Boolean = false,
     val drive: DriveSyncState = DriveSyncState(),
     val allTasks: List<TaskItem> = emptyList(),
     val filteredTasks: List<TaskItem> = emptyList(),
     val kpis: TaskKpis = TaskKpis(),
     val filters: TaskFilters = TaskFilters(),
+    val filterPresets: List<FilterPreset> = emptyList(),
     val choiceLists: ChoiceLists = ChoiceLists(),
     val selectedTaskIds: Set<String> = emptySet(),
     val trash: List<TrashedTask> = emptyList(),
@@ -90,6 +96,7 @@ data class MainUiState(
     val showSetupSheet: Boolean = false,
     val showDrivePickerDialog: Boolean = false,
     val xlsxConversionPromptId: String? = null,
+    val pendingEditTaskId: String? = null,
     // NovaPad state
     val novaTabs: List<NovaTab> = emptyList(),
     val activeNovaIndex: Int = 0,
@@ -115,6 +122,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val toastEvents: SharedFlow<ToastEvent> = _toastEvents.asSharedFlow()
 
     private val _activeSection = MutableStateFlow(MainSection.TRACKER)
+    private val _trackerViewMode = MutableStateFlow(TrackerViewMode.LIST)
     private val _filters = MutableStateFlow(TaskFilters())
     private val _selectedIds = MutableStateFlow<Set<String>>(emptySet())
     private val _driveRuntime = MutableStateFlow(DriveSyncState())
@@ -126,6 +134,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _showSetupSheet = MutableStateFlow(false)
     private val _showDrivePicker = MutableStateFlow(false)
     private val _xlsxPromptId = MutableStateFlow<String?>(null)
+    private val _pendingEditTaskId = MutableStateFlow<String?>(null)
+    private var signInJob: Job? = null
 
     private val _novaTabs = MutableStateFlow<List<NovaTab>>(emptyList())
     private val _activeNovaIndex = MutableStateFlow(0)
@@ -163,12 +173,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val trackerUiFlow = combine(
         _activeSection,
+        _trackerViewMode,
         _filters,
         _selectedIds,
         _driveRuntime,
-        _canUndoRedo
-    ) { section, filters, selIds, drive, undoRedo ->
-        TrackerUiMeta(section, filters, selIds, drive, undoRedo)
+        _canUndoRedo,
+        _pendingEditTaskId
+    ) { arr ->
+        @Suppress("UNCHECKED_CAST")
+        TrackerUiMeta(
+            section = arr[0] as MainSection,
+            viewMode = arr[1] as TrackerViewMode,
+            filters = arr[2] as TaskFilters,
+            selectedIds = arr[3] as Set<String>,
+            drive = arr[4] as DriveSyncState,
+            undoRedo = arr[5] as Pair<Boolean, Boolean>,
+            pendingEditTaskId = arr[6] as String?
+        )
     }
 
     private val dialogsFlow = combine(
@@ -233,6 +254,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         val effectiveDrive = meta.drive.copy(
             clientId = base.prefs.oauthClientId,
+            clientSecret = base.prefs.oauthClientSecret,
+            oauthFlowMode = base.prefs.oauthFlowMode,
+            userEmail = meta.drive.userEmail.ifBlank { base.prefs.signedInEmail },
             sheetId = meta.drive.sheetId.ifBlank { base.prefs.connectedSheetId },
             sheetTitle = meta.drive.sheetTitle.ifBlank { base.prefs.connectedSheetTitle },
             taskTabTitle = meta.drive.taskTabTitle.ifBlank { base.prefs.connectedTaskTabTitle },
@@ -240,12 +264,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
         MainUiState(
             activeSection = meta.section,
+            trackerViewMode = meta.viewMode,
             trackerDarkMode = base.prefs.trackerDarkMode,
             drive = effectiveDrive,
             allTasks = base.tasks,
             filteredTasks = filtered,
             kpis = kpis,
             filters = meta.filters,
+            filterPresets = base.prefs.filterPresets,
             choiceLists = base.prefs.choiceLists,
             selectedTaskIds = meta.selectedIds,
             trash = base.trash,
@@ -259,6 +285,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             showSetupSheet = dialogs.showSetup,
             showDrivePickerDialog = dialogs.showPicker,
             xlsxConversionPromptId = dialogs.xlsxId,
+            pendingEditTaskId = meta.pendingEditTaskId,
             novaTabs = nova.tabs,
             activeNovaIndex = nova.activeIndex.coerceIn(0, (nova.tabs.size - 1).coerceAtLeast(0)),
             novaSettings = base.prefs.novaSettings,
@@ -285,6 +312,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _activeNovaIndex.value = prefs.novaActiveTabIndex.coerceIn(0, (tabs.size - 1).coerceAtLeast(0))
             untitledSeq = prefs.novaUntitledSeq
             refreshNovaUndoRedoState()
+            restoreSavedGoogleSession(prefs)
+        }
+    }
+
+    private suspend fun restoreSavedGoogleSession(prefs: StoredAppPreferences) {
+        if (prefs.signedOutExplicitly || prefs.oauthClientId.isBlank() || !repo.oauth.hasSavedRefreshToken()) {
+            return
+        }
+        val refreshed = repo.oauth.refreshAccessTokenIfPossible(prefs.oauthClientId, prefs.oauthClientSecret)
+        if (!refreshed) return
+        val email = repo.oauth.fetchUserEmail().ifBlank { prefs.signedInEmail }
+        if (email.isNotBlank() && email != prefs.signedInEmail) {
+            repo.prefs.saveSignedInEmail(email)
+        }
+        _driveRuntime.update {
+            it.copy(
+                isSignedIn = true,
+                sessionExpired = false,
+                isSignedOutExplicitly = false,
+                userEmail = email
+            )
+        }
+        if (prefs.connectedSheetId.isNotBlank()) {
+            connectSheetByIdOrUrl(prefs.connectedSheetId, silent = true)
+        }
+    }
+
+    fun onAppResumed() {
+        viewModelScope.launch {
+            val prefs = currentPrefs
+            if (prefs.signedOutExplicitly || prefs.oauthClientId.isBlank()) return@launch
+            if (!repo.oauth.hasValidToken() && repo.oauth.hasSavedRefreshToken()) {
+                val refreshed = repo.oauth.refreshAccessTokenIfPossible(prefs.oauthClientId, prefs.oauthClientSecret)
+                if (refreshed) {
+                    _driveRuntime.update {
+                        it.copy(isSignedIn = true, sessionExpired = false)
+                    }
+                }
+            }
         }
     }
 
@@ -421,7 +487,84 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         emitToast("Redone", ToastKind.SUCCESS)
     }
 
-    fun addTask(): TaskItem {
+    fun setTrackerViewMode(mode: TrackerViewMode) {
+        _trackerViewMode.value = mode
+    }
+
+    fun consumePendingEditTask() {
+        _pendingEditTaskId.value = null
+    }
+
+    fun saveCurrentFilterPreset(name: String) {
+        val clean = name.trim()
+        if (clean.isEmpty()) {
+            emitToast("Enter a preset name", ToastKind.ERROR)
+            return
+        }
+        val f = _filters.value
+        val preset = FilterPreset(
+            name = clean,
+            search = f.search,
+            status = f.status,
+            customer = f.customer,
+            ic = f.ic,
+            priority = f.priority,
+            fromDate = f.fromDate,
+            toDate = f.toDate,
+            dueSoonOnly = f.dueSoonOnly
+        )
+        viewModelScope.launch {
+            val updated = currentPrefs.filterPresets.filterNot { it.name.equals(clean, ignoreCase = true) } + preset
+            repo.prefs.saveFilterPresets(updated)
+            emitToast("Saved filter preset \"$clean\"", ToastKind.SUCCESS)
+        }
+    }
+
+    fun applyFilterPreset(preset: FilterPreset) {
+        _filters.update { cur ->
+            cur.copy(
+                search = preset.search,
+                status = preset.status,
+                customer = preset.customer,
+                ic = preset.ic,
+                priority = preset.priority,
+                fromDate = preset.fromDate,
+                toDate = preset.toDate,
+                dueSoonOnly = preset.dueSoonOnly
+            )
+        }
+        emitToast("Applied preset \"${preset.name}\"", ToastKind.INFO)
+    }
+
+    fun deleteFilterPreset(presetId: String) {
+        viewModelScope.launch {
+            val updated = currentPrefs.filterPresets.filterNot { it.id == presetId }
+            repo.prefs.saveFilterPresets(updated)
+            emitToast("Filter preset removed", ToastKind.INFO)
+        }
+    }
+
+    fun addTask(): TaskItem = addTaskWithStatus(
+        status = if ("Planned" in currentPrefs.choiceLists.statuses) "Planned" else currentPrefs.choiceLists.statuses.firstOrNull().orEmpty()
+    )
+
+    fun addTaskWithStatus(status: String): TaskItem {
+        val current = uiState.value.allTasks
+        pushTaskUndo(current)
+        val lists = currentPrefs.choiceLists
+        val newTask = TaskItem(
+            id = UUID.randomUUID().toString(),
+            date = TaskDateUtils.todayIso(),
+            status = status.ifBlank { lists.statuses.firstOrNull().orEmpty() },
+            priority = if ("Medium" in lists.priorities) "Medium" else lists.priorities.firstOrNull().orEmpty(),
+            sortOrder = current.size
+        )
+        clearFilters()
+        commitTasksChange(current + newTask)
+        return newTask
+    }
+
+    fun createTaskFromNovaNote(title: String, body: String): TaskItem {
         val current = uiState.value.allTasks
         pushTaskUndo(current)
         val lists = currentPrefs.choiceLists
@@ -429,12 +572,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             id = UUID.randomUUID().toString(),
             date = TaskDateUtils.todayIso(),
             status = if ("Planned" in lists.statuses) "Planned" else lists.statuses.firstOrNull().orEmpty(),
+            project = title.trim(),
+            description = body.trim(),
             priority = if ("Medium" in lists.priorities) "Medium" else lists.priorities.firstOrNull().orEmpty(),
             sortOrder = current.size
         )
         clearFilters()
         commitTasksChange(current + newTask)
+        _activeSection.value = MainSection.TRACKER
+        _pendingEditTaskId.value = newTask.id
+        emitToast("Task created from NovaPad note", ToastKind.SUCCESS)
         return newTask
+    }
+
+    fun markTaskDone(task: TaskItem) {
+        val lists = currentPrefs.choiceLists
+        val doneStatus = lists.statuses.firstOrNull { TaskDateUtils.isDoneStatus(it) } ?: "Done"
+        updateTask(task.copy(status = doneStatus))
+        emitToast("Marked Done", ToastKind.SUCCESS)
+    }
+
+    fun rescheduleFollowUp(task: TaskItem, newFollowUpIso: String) {
+        updateTask(task.copy(followUp = newFollowUpIso))
+        emitToast("Follow-up moved to $newFollowUpIso", ToastKind.INFO)
     }
 
     fun updateTask(updated: TaskItem, recordUndo: Boolean = true) {
@@ -590,7 +750,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
             runCatching {
-                repo.drive.saveChoiceLists(sheetId, lists, currentPrefs.oauthClientId)
+                repo.drive.saveChoiceLists(sheetId, lists, currentPrefs.oauthClientId, currentPrefs.oauthClientSecret)
             }.onSuccess {
                 emitToast("Choice lists saved to the sheet's Lists tab", ToastKind.SUCCESS)
             }.onFailure { err ->
@@ -640,32 +800,93 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _showSetupSheet.value = open
     }
 
-    fun saveOAuthClientId(clientId: String) {
-        val clean = clientId.trim()
-        if (clean.isEmpty() || !clean.endsWith(".apps.googleusercontent.com")) {
+    fun saveOAuthConfig(clientId: String, clientSecret: String, mode: OAuthFlowMode) {
+        val cleanId = clientId.trim()
+        if (cleanId.isEmpty() || !cleanId.endsWith(".apps.googleusercontent.com")) {
             emitToast("Client ID must end with .apps.googleusercontent.com", ToastKind.ERROR)
             return
         }
         viewModelScope.launch {
-            repo.prefs.saveOAuthClientId(clean)
-            emitToast("OAuth Client ID saved", ToastKind.SUCCESS)
+            repo.prefs.saveOAuthConfig(cleanId, clientSecret.trim(), mode)
+            emitToast("OAuth configuration saved", ToastKind.SUCCESS)
         }
     }
 
-    fun launchGoogleSignIn(context: Context) {
-        val clientId = currentPrefs.oauthClientId
-        if (clientId.isBlank()) {
+    fun saveOAuthClientId(clientId: String) {
+        saveOAuthConfig(clientId, currentPrefs.oauthClientSecret, currentPrefs.oauthFlowMode)
+    }
+
+    fun launchGoogleSignIn(
+        context: Context,
+        overrideClientId: String? = null,
+        overrideClientSecret: String? = null,
+        overrideMode: OAuthFlowMode? = null
+    ) {
+        val clientId = (overrideClientId ?: currentPrefs.oauthClientId).trim()
+        val clientSecret = (overrideClientSecret ?: currentPrefs.oauthClientSecret).trim()
+        val mode = overrideMode ?: currentPrefs.oauthFlowMode
+
+        if (clientId.isBlank() || !clientId.endsWith(".apps.googleusercontent.com")) {
             _showSetupSheet.value = true
-            emitToast("Paste your Google OAuth Client ID first", ToastKind.ERROR)
+            emitToast("Enter a valid Google OAuth Client ID (.apps.googleusercontent.com)", ToastKind.ERROR)
             return
         }
+
         viewModelScope.launch {
+            repo.prefs.saveOAuthConfig(clientId, clientSecret, mode)
             repo.prefs.setSignedOutExplicitly(false)
         }
-        runCatching {
-            repo.oauth.launchOAuthSignIn(context, clientId)
-        }.onFailure { err ->
-            emitToast("Could not open browser for sign-in: ${err.message}", ToastKind.ERROR)
+
+        if (mode == OAuthFlowMode.LOOPBACK_LOCALHOST) {
+            signInJob?.cancel()
+            signInJob = viewModelScope.launch {
+                _driveRuntime.update { it.copy(isSigningIn = true) }
+                val result = repo.oauth.signInWithLoopback(context, clientId, clientSecret)
+                _driveRuntime.update { it.copy(isSigningIn = false) }
+                result
+                    .onSuccess { res -> onSignInSuccess(res) }
+                    .onFailure { err -> emitToast(err.message ?: "Google sign-in failed", ToastKind.ERROR) }
+            }
+        } else {
+            runCatching {
+                _driveRuntime.update { it.copy(isSigningIn = true) }
+                repo.oauth.launchOAuthSignIn(context, clientId, clientSecret)
+            }.onFailure { err ->
+                _driveRuntime.update { it.copy(isSigningIn = false) }
+                emitToast("Could not open browser for sign-in: ${err.message}", ToastKind.ERROR)
+            }
+        }
+    }
+
+    fun cancelSignIn() {
+        signInJob?.cancel()
+        signInJob = null
+        repo.oauth.cancelPendingLoopback()
+        _driveRuntime.update { it.copy(isSigningIn = false) }
+    }
+
+    private suspend fun onSignInSuccess(result: OAuthSignInResult) {
+        repo.prefs.setSignedOutExplicitly(false)
+        if (result.email.isNotBlank()) {
+            repo.prefs.saveSignedInEmail(result.email)
+        }
+        _driveRuntime.update {
+            it.copy(
+                isSignedIn = true,
+                isSigningIn = false,
+                sessionExpired = false,
+                isSignedOutExplicitly = false,
+                userEmail = result.email.ifBlank { it.userEmail }
+            )
+        }
+        val who = if (result.email.isNotBlank()) " as ${result.email}" else ""
+        emitToast("Signed in to Google$who", ToastKind.SUCCESS)
+        val savedId = currentPrefs.connectedSheetId
+        if (savedId.isNotBlank()) {
+            connectSheetByIdOrUrl(savedId)
+        } else {
+            _showDrivePicker.value = true
+            loadDriveSpreadsheets()
         }
     }
 
@@ -677,44 +898,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             repo.oauth.setManualAccessToken(clean)
-            repo.prefs.setSignedOutExplicitly(false)
-            _driveRuntime.update { it.copy(isSignedIn = true, sessionExpired = false, isSignedOutExplicitly = false) }
-            emitToast("Signed in with Google token", ToastKind.SUCCESS)
-            val savedId = currentPrefs.connectedSheetId
-            if (savedId.isNotBlank()) connectSheetByIdOrUrl(savedId)
-            else _showDrivePicker.value = true
+            val email = repo.oauth.fetchUserEmail()
+            onSignInSuccess(OAuthSignInResult(accessToken = clean, email = email))
         }
     }
 
     fun handleOAuthRedirect(uri: Uri) {
         viewModelScope.launch {
-            repo.oauth.handleRedirectUri(uri)
-                .onSuccess {
-                    repo.prefs.setSignedOutExplicitly(false)
-                    _driveRuntime.update {
-                        it.copy(isSignedIn = true, sessionExpired = false, isSignedOutExplicitly = false)
-                    }
-                    emitToast("Signed in to Google", ToastKind.SUCCESS)
-                    val savedId = currentPrefs.connectedSheetId
-                    if (savedId.isNotBlank()) {
-                        connectSheetByIdOrUrl(savedId)
-                    } else {
-                        _showDrivePicker.value = true
-                        loadDriveSpreadsheets()
-                    }
-                }
-                .onFailure { err ->
-                    emitToast(err.message ?: "Google sign-in failed", ToastKind.ERROR)
-                }
+            val result = repo.oauth.handleRedirectUri(uri)
+            _driveRuntime.update { it.copy(isSigningIn = false) }
+            result
+                .onSuccess { res -> onSignInSuccess(res) }
+                .onFailure { err -> emitToast(err.message ?: "Google sign-in failed", ToastKind.ERROR) }
         }
     }
 
     fun signOutGoogle() {
+        cancelSignIn()
         viewModelScope.launch {
             repo.oauth.signOut()
             repo.prefs.setSignedOutExplicitly(true)
+            repo.prefs.saveSignedInEmail("")
             _driveRuntime.update {
-                it.copy(isSignedIn = false, sessionExpired = true, isSignedOutExplicitly = true)
+                it.copy(
+                    isSignedIn = false,
+                    isSigningIn = false,
+                    sessionExpired = false,
+                    isSignedOutExplicitly = true,
+                    userEmail = ""
+                )
             }
             emitToast("Signed out — auto-sync paused until you sign in again", ToastKind.INFO)
         }
@@ -737,7 +949,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _driveFilesLoading.value = true
             runCatching {
-                repo.drive.listDriveSpreadsheets(currentPrefs.oauthClientId)
+                repo.drive.listDriveSpreadsheets(currentPrefs.oauthClientId, currentPrefs.oauthClientSecret)
             }.onSuccess { files ->
                 _driveFiles.value = files
             }.onFailure { err ->
@@ -750,22 +962,66 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun connectSheetByIdOrUrl(input: String) {
-        val sheetId = repo.drive.extractSpreadsheetId(input)
-        if (sheetId == null) {
-            emitToast("Paste a valid Google Sheets link or spreadsheet ID", ToastKind.ERROR)
-            return
-        }
+    fun createNewTrackerSheetInDrive(title: String = "Daily Task Tracker") {
         if (repo.oauth.accessToken == null) {
             emitToast("Sign in with Google first", ToastKind.ERROR)
             return
         }
         viewModelScope.launch {
+            _driveRuntime.update { it.copy(isSyncing = true, syncLabel = "Creating sheet…") }
+            runCatching {
+                repo.drive.createNewTrackerSheet(
+                    title = title,
+                    clientId = currentPrefs.oauthClientId,
+                    clientSecret = currentPrefs.oauthClientSecret
+                )
+            }.onSuccess { res ->
+                repo.prefs.saveConnectedSheet(res.sheetId, res.title, res.taskTabTitle)
+                repo.prefs.saveLastSheetValuesJson("[]")
+                _driveRuntime.update {
+                    it.copy(
+                        sheetId = res.sheetId,
+                        sheetTitle = res.title,
+                        taskTabTitle = res.taskTabTitle,
+                        taskSheetId = res.taskSheetId,
+                        isSyncing = false,
+                        isDirty = false,
+                        syncLabel = "Created & connected"
+                    )
+                }
+                _showDrivePicker.value = false
+                _showSetupSheet.value = false
+                emitToast("Created & connected: ${res.title}", ToastKind.SUCCESS)
+                if (uiState.value.allTasks.isNotEmpty()) {
+                    saveToDrive(manual = false, forceOverwrite = true)
+                }
+                scheduleNovaDrivePush(_novaTabs.value)
+            }.onFailure { err ->
+                _driveRuntime.update { it.copy(isSyncing = false, syncLabel = "") }
+                if ((err as? GoogleApiException)?.httpCode == 401) {
+                    _driveRuntime.update { it.copy(isSignedIn = false, sessionExpired = true) }
+                }
+                emitToast("Could not create sheet: ${err.message}", ToastKind.ERROR)
+            }
+        }
+    }
+
+    fun connectSheetByIdOrUrl(input: String, silent: Boolean = false) {
+        val sheetId = repo.drive.extractSpreadsheetId(input)
+        if (sheetId == null) {
+            if (!silent) emitToast("Paste a valid Google Sheets link or spreadsheet ID", ToastKind.ERROR)
+            return
+        }
+        if (repo.oauth.accessToken == null) {
+            if (!silent) emitToast("Sign in with Google first", ToastKind.ERROR)
+            return
+        }
+        viewModelScope.launch {
             _driveRuntime.update { it.copy(isSyncing = true, syncLabel = "Connecting…") }
             runCatching {
-                val res = repo.drive.connectSheet(sheetId, currentPrefs.oauthClientId)
-                val lists = repo.drive.loadChoiceLists(res.sheetId, res.allTabs, currentPrefs.oauthClientId)
-                val (tasks, rawValuesJson) = repo.drive.loadTaskRows(res.sheetId, res.taskTabTitle, currentPrefs.oauthClientId)
+                val res = repo.drive.connectSheet(sheetId, currentPrefs.oauthClientId, currentPrefs.oauthClientSecret)
+                val lists = repo.drive.loadChoiceLists(res.sheetId, res.allTabs, currentPrefs.oauthClientId, currentPrefs.oauthClientSecret)
+                val (tasks, rawValuesJson) = repo.drive.loadTaskRows(res.sheetId, res.taskTabTitle, currentPrefs.oauthClientId, currentPrefs.oauthClientSecret)
                 Triple(res, lists, tasks to rawValuesJson)
             }.onSuccess { (res, loadedLists, tasksPair) ->
                 val (tasks, rawJson) = tasksPair
@@ -787,7 +1043,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 _showDrivePicker.value = false
                 _showSetupSheet.value = false
-                emitToast("Connected: ${res.title}", ToastKind.SUCCESS)
+                if (!silent) emitToast("Connected: ${res.title}", ToastKind.SUCCESS)
                 pullNovaNotesFromDriveIfPristine(res.sheetId)
             }.onFailure { err ->
                 _driveRuntime.update { it.copy(isSyncing = false, syncLabel = "") }
@@ -798,7 +1054,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if ((err as? GoogleApiException)?.httpCode == 401) {
                         _driveRuntime.update { it.copy(isSignedIn = false, sessionExpired = true) }
                     }
-                    emitToast("Could not open sheet: $msg", ToastKind.ERROR)
+                    if (!silent) emitToast("Could not open sheet: $msg", ToastKind.ERROR)
                 }
             }
         }
@@ -810,7 +1066,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             emitToast("Converting to Google Sheets format…", ToastKind.INFO)
             runCatching {
-                repo.drive.convertXlsxToGoogleSheets(fileId, currentPrefs.oauthClientId)
+                repo.drive.convertXlsxToGoogleSheets(fileId, currentPrefs.oauthClientId, currentPrefs.oauthClientSecret)
             }.onSuccess { newId ->
                 emitToast("Converted — connecting to new Google Sheet", ToastKind.SUCCESS)
                 connectSheetByIdOrUrl(newId)
@@ -846,7 +1102,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val tasks = uiState.value.allTasks
             if (manual) {
-                // Always also keep a local snapshot
                 repo.createLocalSnapshot(tasks, "Local ")
             }
             val sheetId = currentPrefs.connectedSheetId
@@ -873,7 +1128,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     lastSheetValuesJson = currentPrefs.lastSyncedSheetValuesJson,
                     forceOverwrite = forceOverwrite,
                     createSnapshot = createSnap,
-                    clientId = currentPrefs.oauthClientId
+                    clientId = currentPrefs.oauthClientId,
+                    clientSecret = currentPrefs.oauthClientSecret
                 )
             }.onSuccess { outcome ->
                 when (outcome) {
@@ -918,6 +1174,61 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun resolveConflictReload() {
+        _showConflictDialog.value = false
+        refreshFromDrive()
+    }
+
+    fun resolveConflictMerge() {
+        _showConflictDialog.value = false
+        val sheetId = currentPrefs.connectedSheetId
+        if (sheetId.isBlank() || repo.oauth.accessToken == null) return
+        viewModelScope.launch {
+            _driveRuntime.update { it.copy(isSyncing = true, syncLabel = "Merging…") }
+            runCatching {
+                repo.drive.fetchRemoteTasks(
+                    sheetId = sheetId,
+                    taskTabTitle = currentPrefs.connectedTaskTabTitle,
+                    clientId = currentPrefs.oauthClientId,
+                    clientSecret = currentPrefs.oauthClientSecret
+                )
+            }.onSuccess { (remoteTasks, _) ->
+                val localTasks = uiState.value.allTasks
+                pushTaskUndo(localTasks)
+                val merged = TaskDateUtils.mergeTasks(remoteTasks, localTasks)
+                repo.saveTasksLocally(merged)
+                // Save merged result directly to Drive
+                val outcome = runCatching {
+                    repo.drive.saveTasksSafe(
+                        sheetId = sheetId,
+                        taskTabTitle = currentPrefs.connectedTaskTabTitle,
+                        taskSheetId = _driveRuntime.value.taskSheetId,
+                        tasks = merged,
+                        lastSheetValuesJson = "",
+                        forceOverwrite = true,
+                        createSnapshot = true,
+                        clientId = currentPrefs.oauthClientId,
+                        clientSecret = currentPrefs.oauthClientSecret
+                    )
+                }.getOrNull()
+                if (outcome is SaveTasksOutcome.Success) {
+                    repo.prefs.saveLastSheetValuesJson(outcome.newLastSheetValuesJson)
+                    val timeStr = LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm"))
+                    _driveRuntime.update {
+                        it.copy(isSyncing = false, isDirty = false, syncLabel = "Merged $timeStr", lastSyncedLabel = timeStr)
+                    }
+                    emitToast("Merged ${merged.size} tasks & saved to Drive", ToastKind.SUCCESS)
+                } else {
+                    _driveRuntime.update { it.copy(isSyncing = false, syncLabel = "Merged locally") }
+                    emitToast("Merged locally — tap Save to retry Drive sync", ToastKind.INFO)
+                }
+            }.onFailure { err ->
+                _driveRuntime.update { it.copy(isSyncing = false, syncLabel = "Merge failed") }
+                emitToast("Could not merge: ${err.message}", ToastKind.ERROR)
+            }
+        }
+    }
+
     fun resolveConflictOverwrite() {
         _showConflictDialog.value = false
         saveToDrive(manual = true, forceOverwrite = true)
@@ -927,7 +1238,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _showConflictDialog.value = false
     }
 
-    fun attachDriveFileToTask(taskId: String, fileName: String, mimeType: String, bytes: ByteArray) {
+    fun attachDriveFileToTask(
+        taskId: String,
+        fileName: String,
+        mimeType: String,
+        bytes: ByteArray,
+        onUploaded: (String) -> Unit = {}
+    ) {
         val sheetId = currentPrefs.connectedSheetId
         if (repo.oauth.accessToken == null || sheetId.isBlank()) {
             emitToast("Sign in and connect a sheet first to upload attachments to Drive", ToastKind.ERROR)
@@ -936,12 +1253,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             emitToast("Uploading $fileName to Drive…", ToastKind.INFO)
             runCatching {
-                repo.drive.uploadDeliverableAttachment(sheetId, fileName, mimeType, bytes, currentPrefs.oauthClientId)
+                repo.drive.uploadDeliverableAttachment(
+                    sheetId = sheetId,
+                    fileName = fileName,
+                    mimeType = mimeType,
+                    bytes = bytes,
+                    clientId = currentPrefs.oauthClientId,
+                    clientSecret = currentPrefs.oauthClientSecret
+                )
             }.onSuccess { link ->
-                val task = uiState.value.allTasks.firstOrNull { it.id == taskId } ?: return@onSuccess
                 val entry = "$fileName: $link"
-                val updatedDeliv = if (task.deliverables.isBlank()) entry else "${task.deliverables}\n$entry"
-                updateTask(task.copy(deliverables = updatedDeliv))
+                onUploaded(entry)
+                val task = uiState.value.allTasks.firstOrNull { it.id == taskId }
+                if (task != null) {
+                    val updatedDeliv = if (task.deliverables.isBlank()) entry else "${task.deliverables}\n$entry"
+                    updateTask(task.copy(deliverables = updatedDeliv))
+                }
                 emitToast("Attached $fileName (private in your Drive)", ToastKind.SUCCESS)
             }.onFailure { err ->
                 emitToast("Upload failed: ${err.message}", ToastKind.ERROR)
@@ -956,7 +1283,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _versionsLoading.value = true
             runCatching {
-                repo.drive.getBackupTabs(sheetId, currentPrefs.oauthClientId)
+                repo.drive.getBackupTabs(sheetId, currentPrefs.oauthClientId, currentPrefs.oauthClientSecret)
             }.onSuccess { list ->
                 _versions.value = list
             }.onFailure { err ->
@@ -993,7 +1320,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     backupTitle = snapshot.title,
                     taskTabTitle = currentPrefs.connectedTaskTabTitle,
                     taskSheetId = _driveRuntime.value.taskSheetId,
-                    clientId = currentPrefs.oauthClientId
+                    clientId = currentPrefs.oauthClientId,
+                    clientSecret = currentPrefs.oauthClientSecret
                 )
             }.onSuccess { (tasks, rawJson) ->
                 repo.prefs.saveLastSheetValuesJson(rawJson)
@@ -1017,7 +1345,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val sheetId = currentPrefs.connectedSheetId
             val idInt = snapshot.id.toIntOrNull() ?: return@launch
             runCatching {
-                repo.drive.deleteBackupTab(sheetId, idInt, currentPrefs.oauthClientId)
+                repo.drive.deleteBackupTab(sheetId, idInt, currentPrefs.oauthClientId, currentPrefs.oauthClientSecret)
             }.onSuccess {
                 loadVersionHistory()
                 emitToast("Snapshot deleted", ToastKind.SUCCESS)
@@ -1349,7 +1677,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         novaDrivePushJob = viewModelScope.launch {
             delay(1000L)
             runCatching {
-                repo.drive.pushNotesToSheetAndDrive(sheetId, tabs, currentPrefs.oauthClientId)
+                repo.drive.pushNotesToSheetAndDrive(sheetId, tabs, currentPrefs.oauthClientId, currentPrefs.oauthClientSecret)
             }.onSuccess { truncated ->
                 _novaSaveLabel.value = "Auto-saved · synced to Drive"
                 if (truncated) {
@@ -1370,7 +1698,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
             val remoteNotes = runCatching {
-                repo.drive.loadNotesFromSheet(sheetId, currentPrefs.oauthClientId)
+                repo.drive.loadNotesFromSheet(sheetId, currentPrefs.oauthClientId, currentPrefs.oauthClientSecret)
             }.getOrDefault(emptyList())
             if (remoteNotes.isNotEmpty()) {
                 _novaTabs.value = remoteNotes
@@ -1392,10 +1720,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private data class TrackerUiMeta(
         val section: MainSection,
+        val viewMode: TrackerViewMode,
         val filters: TaskFilters,
         val selectedIds: Set<String>,
         val drive: DriveSyncState,
-        val undoRedo: Pair<Boolean, Boolean>
+        val undoRedo: Pair<Boolean, Boolean>,
+        val pendingEditTaskId: String?
     )
 
     private data class DialogStates(

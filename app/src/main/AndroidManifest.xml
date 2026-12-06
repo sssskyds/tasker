@@ -23,6 +23,16 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
             <!-- OAuth2 PKCE redirect URI handler for Google Drive / Sheets Sign-In -->
+            <!-- Handles RFC 8252 Android single-slash URI: com.aistudio.tasktracker.nvpdtx:/oauth2redirect -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="com.aistudio.tasktracker.nvpdtx"
+                    android:pathPrefix="/oauth2redirect" />
+            </intent-filter>
+            <!-- Also handles double-slash URI: com.aistudio.tasktracker.nvpdtx://oauth2redirect -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />

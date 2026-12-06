@@ -11,9 +11,11 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.ChoiceLists
+import com.example.model.FilterPreset
 import com.example.model.NovaFont
 import com.example.model.NovaSettings
 import com.example.model.NovaTheme
+import com.example.model.OAuthFlowMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.encodeToString
@@ -24,11 +26,15 @@ private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(na
 data class StoredAppPreferences(
     val trackerDarkMode: Boolean = false,
     val oauthClientId: String = "",
+    val oauthClientSecret: String = "",
+    val oauthFlowMode: OAuthFlowMode = OAuthFlowMode.ANDROID_CUSTOM_URI,
+    val signedInEmail: String = "",
     val connectedSheetId: String = "",
     val connectedSheetTitle: String = "",
     val connectedTaskTabTitle: String = "Task Log",
     val signedOutExplicitly: Boolean = false,
     val choiceLists: ChoiceLists = ChoiceLists(),
+    val filterPresets: List<FilterPreset> = emptyList(),
     val lastSyncedSheetValuesJson: String = "",
     val novaActiveTabIndex: Int = 0,
     val novaUntitledSeq: Int = 1,
@@ -42,11 +48,15 @@ class PreferencesRepository(
     private object Keys {
         val TRACKER_DARK = booleanPreferencesKey("tracker_dark")
         val OAUTH_CLIENT_ID = stringPreferencesKey("oauth_client_id")
+        val OAUTH_CLIENT_SECRET = stringPreferencesKey("oauth_client_secret")
+        val OAUTH_FLOW_MODE = stringPreferencesKey("oauth_flow_mode")
+        val SIGNED_IN_EMAIL = stringPreferencesKey("signed_in_email")
         val SHEET_ID = stringPreferencesKey("sheet_id")
         val SHEET_TITLE = stringPreferencesKey("sheet_title")
         val TASK_TAB_TITLE = stringPreferencesKey("task_tab_title")
         val SIGNED_OUT = booleanPreferencesKey("signed_out")
         val CHOICE_LISTS_JSON = stringPreferencesKey("choice_lists_json")
+        val FILTER_PRESETS_JSON = stringPreferencesKey("filter_presets_json")
         val LAST_SHEET_VALUES_JSON = stringPreferencesKey("last_sheet_values_json")
         val NOVA_ACTIVE_TAB = intPreferencesKey("nova_active_tab")
         val NOVA_UNTITLED_SEQ = intPreferencesKey("nova_untitled_seq")
@@ -66,14 +76,26 @@ class PreferencesRepository(
             runCatching { json.decodeFromString<ChoiceLists>(raw) }.getOrNull()
         } ?: ChoiceLists()
 
+        val presets = prefs[Keys.FILTER_PRESETS_JSON]?.let { raw ->
+            runCatching { json.decodeFromString<List<FilterPreset>>(raw) }.getOrNull()
+        } ?: emptyList()
+
+        val flowMode = prefs[Keys.OAUTH_FLOW_MODE]?.let { name ->
+            OAuthFlowMode.entries.firstOrNull { it.name == name }
+        } ?: OAuthFlowMode.ANDROID_CUSTOM_URI
+
         StoredAppPreferences(
             trackerDarkMode = prefs[Keys.TRACKER_DARK] ?: false,
             oauthClientId = prefs[Keys.OAUTH_CLIENT_ID] ?: "",
+            oauthClientSecret = prefs[Keys.OAUTH_CLIENT_SECRET] ?: "",
+            oauthFlowMode = flowMode,
+            signedInEmail = prefs[Keys.SIGNED_IN_EMAIL] ?: "",
             connectedSheetId = prefs[Keys.SHEET_ID] ?: "",
             connectedSheetTitle = prefs[Keys.SHEET_TITLE] ?: "",
             connectedTaskTabTitle = prefs[Keys.TASK_TAB_TITLE] ?: "Task Log",
             signedOutExplicitly = prefs[Keys.SIGNED_OUT] ?: false,
             choiceLists = lists,
+            filterPresets = presets,
             lastSyncedSheetValuesJson = prefs[Keys.LAST_SHEET_VALUES_JSON] ?: "",
             novaActiveTabIndex = prefs[Keys.NOVA_ACTIVE_TAB] ?: 0,
             novaUntitledSeq = prefs[Keys.NOVA_UNTITLED_SEQ] ?: 1,
@@ -99,8 +121,20 @@ class PreferencesRepository(
         context.dataStore.edit { it[Keys.TRACKER_DARK] = dark }
     }
 
+    suspend fun saveOAuthConfig(clientId: String, clientSecret: String, mode: OAuthFlowMode) {
+        context.dataStore.edit {
+            it[Keys.OAUTH_CLIENT_ID] = clientId.trim()
+            it[Keys.OAUTH_CLIENT_SECRET] = clientSecret.trim()
+            it[Keys.OAUTH_FLOW_MODE] = mode.name
+        }
+    }
+
     suspend fun saveOAuthClientId(clientId: String) {
         context.dataStore.edit { it[Keys.OAUTH_CLIENT_ID] = clientId.trim() }
+    }
+
+    suspend fun saveSignedInEmail(email: String) {
+        context.dataStore.edit { it[Keys.SIGNED_IN_EMAIL] = email.trim() }
     }
 
     suspend fun saveConnectedSheet(sheetId: String, sheetTitle: String, taskTabTitle: String) {
@@ -117,6 +151,10 @@ class PreferencesRepository(
 
     suspend fun saveChoiceLists(lists: ChoiceLists) {
         context.dataStore.edit { it[Keys.CHOICE_LISTS_JSON] = json.encodeToString(lists) }
+    }
+
+    suspend fun saveFilterPresets(presets: List<FilterPreset>) {
+        context.dataStore.edit { it[Keys.FILTER_PRESETS_JSON] = json.encodeToString(presets) }
     }
 
     suspend fun saveLastSheetValuesJson(valuesJson: String) {

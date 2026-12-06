@@ -68,6 +68,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.remote.GoogleOAuthManager
 import com.example.model.MainSection
 import com.example.ui.nova.NovaPadScreen
 import com.example.ui.theme.NavyPrimary
@@ -106,14 +107,21 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        viewModel.onAppResumed()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         handleOAuthIntent(intent)
     }
 
     private fun handleOAuthIntent(intent: Intent?) {
         val data: Uri = intent?.data ?: return
-        if (data.scheme == "com.aistudio.tasktracker.nvpdtx" && data.host == "oauth2redirect") {
+        if (GoogleOAuthManager.isOAuthRedirectUri(data)) {
+            intent.data = null
             viewModel.handleOAuthRedirect(data)
         }
     }
@@ -267,15 +275,23 @@ private fun DailyTaskTrackerApp(
     if (state.showSetupSheet) {
         GoogleSetupAndConnectSheet(
             currentClientId = state.drive.clientId,
+            currentClientSecret = state.drive.clientSecret,
+            currentFlowMode = state.drive.oauthFlowMode,
             currentSheetId = state.drive.sheetId,
+            userEmail = state.drive.userEmail,
             isSignedIn = state.drive.isSignedIn,
+            isSigningIn = state.drive.isSigningIn,
             onDismiss = { viewModel.openSetupSheet(false) },
-            onSaveClientId = { viewModel.saveOAuthClientId(it) },
-            onLaunchSignIn = { viewModel.launchGoogleSignIn(context) },
+            onSaveOAuthConfig = { id, secret, mode -> viewModel.saveOAuthConfig(id, secret, mode) },
+            onLaunchSignIn = { id, secret, mode ->
+                viewModel.launchGoogleSignIn(context, id, secret, mode)
+            },
+            onCancelSignIn = { viewModel.cancelSignIn() },
             onApplyManualToken = { viewModel.applyManualBearerToken(it) },
             onSignOut = { viewModel.signOutGoogle() },
             onConnectSheetUrl = { viewModel.connectSheetByIdOrUrl(it) },
-            onOpenDrivePicker = { viewModel.openDrivePicker() }
+            onOpenDrivePicker = { viewModel.openDrivePicker() },
+            onCreateNewSheet = { title -> viewModel.createNewTrackerSheetInDrive(title) }
         )
     }
 
@@ -285,7 +301,8 @@ private fun DailyTaskTrackerApp(
             isLoading = state.driveFilesLoading,
             onDismiss = { viewModel.closeDrivePicker() },
             onRefresh = { viewModel.loadDriveSpreadsheets() },
-            onSelectFile = { file -> viewModel.connectSheetByIdOrUrl(file.id) }
+            onSelectFile = { file -> viewModel.connectSheetByIdOrUrl(file.id) },
+            onCreateNewSheet = { title -> viewModel.createNewTrackerSheetInDrive(title) }
         )
     }
 }
@@ -335,10 +352,15 @@ private fun AppTopHeader(
                     }
                 }
                 Text(
-                    text = if (state.drive.sheetTitle.isNotBlank()) {
-                        "${state.drive.sheetTitle} → ${state.drive.taskTabTitle}"
-                    } else {
-                        "No sheet connected"
+                    text = when {
+                        state.drive.sheetTitle.isNotBlank() ->
+                            "${state.drive.sheetTitle} → ${state.drive.taskTabTitle}"
+                        state.drive.isSignedIn && state.drive.userEmail.isNotBlank() ->
+                            "Signed in as ${state.drive.userEmail}"
+                        state.drive.isSignedIn ->
+                            "Signed in · pick or create a sheet"
+                        else ->
+                            "No sheet connected"
                     },
                     fontSize = 11.sp,
                     color = Color.White.copy(alpha = 0.78f),

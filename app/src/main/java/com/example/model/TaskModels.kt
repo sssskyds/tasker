@@ -66,6 +66,40 @@ data class TaskFilters(
 )
 
 @Serializable
+enum class OAuthFlowMode(val label: String) {
+    ANDROID_CUSTOM_URI("Android OAuth Client"),
+    LOOPBACK_LOCALHOST("Desktop OAuth Client (Loopback)")
+}
+
+enum class TrackerViewMode(val label: String) {
+    LIST("List"),
+    BOARD("Board"),
+    TIMELINE("Timeline")
+}
+
+enum class TimelineBucket(val title: String, val subtitle: String) {
+    OVERDUE("Overdue Follow-ups", "Past follow-up date and not yet completed"),
+    TODAY("Due Today", "Scheduled for follow-up today"),
+    NEXT_7_DAYS("Next 7 Days", "Upcoming follow-ups this week"),
+    LATER("Later", "Scheduled beyond 7 days"),
+    UNSCHEDULED("No Follow-up Date", "Tasks without a follow-up deadline")
+}
+
+@Serializable
+data class FilterPreset(
+    val id: String = UUID.randomUUID().toString(),
+    val name: String,
+    val search: String = "",
+    val status: String = "",
+    val customer: String = "",
+    val ic: String = "",
+    val priority: String = "",
+    val fromDate: String = "",
+    val toDate: String = "",
+    val dueSoonOnly: Boolean = false
+)
+
+@Serializable
 data class VersionSnapshot(
     val id: String,
     val title: String,
@@ -77,11 +111,15 @@ data class VersionSnapshot(
 
 data class DriveSyncState(
     val clientId: String = "",
+    val clientSecret: String = "",
+    val oauthFlowMode: OAuthFlowMode = OAuthFlowMode.ANDROID_CUSTOM_URI,
+    val userEmail: String = "",
     val sheetId: String = "",
     val sheetTitle: String = "",
     val taskTabTitle: String = "Task Log",
     val taskSheetId: Int? = null,
     val isSignedIn: Boolean = false,
+    val isSigningIn: Boolean = false,
     val isSignedOutExplicitly: Boolean = false,
     val sessionExpired: Boolean = false,
     val isSyncing: Boolean = false,
@@ -126,9 +164,37 @@ object TaskDateUtils {
         return fu.isNotEmpty() && fu < todayIso() && !isDoneStatus(task.status)
     }
 
-    fun isDueSoon(task: TaskItem): Boolean {
+    fun isDueSoon(task: TaskItem, today: String = todayIso()): Boolean {
         val fu = normalizeIso(task.followUp)
-        return fu.isNotEmpty() && fu <= addDaysIso(todayIso(), 7) && !isDoneStatus(task.status)
+        return fu.isNotEmpty() && fu <= addDaysIso(today, 7) && !isDoneStatus(task.status)
+    }
+
+    fun timelineBucketFor(task: TaskItem, today: String = todayIso()): TimelineBucket? {
+        if (isDoneStatus(task.status)) return null
+        val fu = normalizeIso(task.followUp)
+        if (fu.isEmpty()) return TimelineBucket.UNSCHEDULED
+        val weekEnd = addDaysIso(today, 7)
+        return when {
+            fu < today -> TimelineBucket.OVERDUE
+            fu == today -> TimelineBucket.TODAY
+            fu <= weekEnd -> TimelineBucket.NEXT_7_DAYS
+            else -> TimelineBucket.LATER
+        }
+    }
+
+    fun taskDedupKey(t: TaskItem): String = listOf(
+        normalizeIso(t.date),
+        t.customer.trim().lowercase(),
+        t.project.trim().lowercase(),
+        t.ic.trim().lowercase(),
+        t.description.trim().lowercase()
+    ).joinToString("|")
+
+    fun mergeTasks(remote: List<TaskItem>, local: List<TaskItem>): List<TaskItem> {
+        val merged = LinkedHashMap<String, TaskItem>()
+        remote.forEach { t -> merged[taskDedupKey(t)] = t }
+        local.forEach { t -> merged[taskDedupKey(t)] = t }
+        return merged.values.mapIndexed { idx, item -> item.copy(sortOrder = idx) }
     }
 }
 

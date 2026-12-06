@@ -1,7 +1,11 @@
 package com.example.data.remote
 
+import android.content.ActivityNotFoundException
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.util.Base64
 import androidx.browser.customtabs.CustomTabsIntent
 import kotlinx.coroutines.Dispatchers
@@ -12,150 +16,403 @@ import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.SocketTimeoutException
 import java.security.MessageDigest
 import java.security.SecureRandom
 
+data class OAuthSignInResult(
+    val accessToken: String,
+    val email: String = ""
+)
+
 /**
- * Handles Google OAuth 2.0 PKCE flow via Chrome Custom Tabs and token exchange/refresh.
- * Tokens are kept in memory (never written to persistent storage, matching web v1.1.0+ security rule).
+ * Handles Google OAuth 2.0 PKCE flow for Android:
+ *  - Mode 1: Android OAuth Client ID via RFC 8252 Custom URI Scheme (`com.aistudio.tasktracker.nvpdtx:/oauth2redirect`)
+ *  - Mode 2: Desktop OAuth Client ID via Loopback Redirect (`http://127.0.0.1:<port>/oauth2redirect`)
+ *
+ * Access tokens remain strictly in memory. Pending PKCE state and offline refresh token are kept
+ * in app-private SharedPreferences so sign-in survives Activity recreation and app restarts until Sign Out.
  */
 class GoogleOAuthManager(
+    context: Context,
     private val httpClient: OkHttpClient = OkHttpClient(),
     private val json: Json = Json { ignoreUnknownKeys = true }
 ) {
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences("oauth_session_prefs", Context.MODE_PRIVATE)
+
     companion object {
-        const val REDIRECT_URI = "com.aistudio.tasktracker.nvpdtx:/oauth2redirect"
-        const val SCOPES = "https://www.googleapis.com/auth/spreadsheets https://www.googleapis.com/auth/drive.file"
+        const val APP_PACKAGE_SCHEME = "com.aistudio.tasktracker.nvpdtx"
+        const val REDIRECT_URI = "$APP_PACKAGE_SCHEME:/oauth2redirect"
+        const val SCOPES =
+            "openid email profile https://www.googleapis.com/auth/spreadsheets https://www.googleapis.com/auth/drive.file"
         private const val AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth"
         private const val TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
         private const val REVOKE_ENDPOINT = "https://oauth2.googleapis.com/revoke"
-    }
+        private const val USERINFO_ENDPOINT = "https://www.googleapis.com/oauth2/v3/userinfo"
 
-    private var pendingCodeVerifier: String? = null
-    private var pendingClientId: String? = null
-    private var pendingState: String? = null
+        private const val KEY_PENDING_VERIFIER = "pending_verifier"
+        private const val KEY_PENDING_STATE = "pending_state"
+        private const val KEY_PENDING_CLIENT_ID = "pending_client_id"
+        private const val KEY_PENDING_CLIENT_SECRET = "pending_client_secret"
+        private const val KEY_PENDING_REDIRECT = "pending_redirect"
+        private const val KEY_REFRESH_TOKEN = "refresh_token"
+
+        fun isOAuthRedirect(scheme: String?, host: String?, path: String?): Boolean {
+            if (scheme != APP_PACKAGE_SCHEME) return false
+            return host == "oauth2redirect" || path?.startsWith("/oauth2redirect") == true
+        }
+
+        fun isOAuthRedirectUri(uri: Uri?): Boolean {
+            if (uri == null) return false
+            return isOAuthRedirect(uri.scheme, uri.host, uri.path)
+        }
+
+        @Suppress("DEPRECATION")
+        fun getAppSigningSha1(context: Context): String = runCatching {
+            val pm = context.packageManager
+            val pkg = context.packageName
+            val sigBytes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val info = pm.getPackageInfo(pkg, PackageManager.GET_SIGNING_CERTIFICATES)
+                val signingInfo = info.signingInfo
+                val sigs = if (signingInfo?.hasMultipleSigners() == true) {
+                    signingInfo.apkContentsSigners
+                } else {
+                    signingInfo?.signingCertificateHistory
+                }
+                sigs?.firstOrNull()?.toByteArray()
+            } else {
+                val info = pm.getPackageInfo(pkg, PackageManager.GET_SIGNATURES)
+                info.signatures?.firstOrNull()?.toByteArray()
+            } ?: return@runCatching "Unavailable"
+
+            val digest = MessageDigest.getInstance("SHA-1").digest(sigBytes)
+            digest.joinToString(":") { b -> "%02X".format(b) }
+        }.getOrDefault("Unavailable")
+    }
 
     @Volatile
     var accessToken: String? = null
         private set
 
     @Volatile
-    var refreshToken: String? = null
+    var refreshToken: String? = prefs.getString(KEY_REFRESH_TOKEN, null)
         private set
 
     @Volatile
     var tokenExpiresAtMs: Long = 0L
         private set
 
+    @Volatile
+    private var activeLoopbackServer: ServerSocket? = null
+
     fun hasValidToken(): Boolean {
         val tok = accessToken ?: return false
         return tok.isNotBlank() && System.currentTimeMillis() < (tokenExpiresAtMs - 60_000L)
     }
+
+    fun hasSavedRefreshToken(): Boolean = !refreshToken.isNullOrBlank()
 
     fun setManualAccessToken(token: String, expiresInSeconds: Long = 3500L) {
         accessToken = token.trim()
         tokenExpiresAtMs = System.currentTimeMillis() + (expiresInSeconds - 120L).coerceAtLeast(60L) * 1000L
     }
 
-    fun launchOAuthSignIn(context: Context, clientId: String) {
-        val cleanClientId = clientId.trim()
+    private fun generatePkcePair(): Triple<String, String, String> {
         val verifierBytes = ByteArray(32).also { SecureRandom().nextBytes(it) }
-        val codeVerifier = Base64.encodeToString(verifierBytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
-        val challengeBytes = MessageDigest.getInstance("SHA-256").digest(codeVerifier.toByteArray(Charsets.US_ASCII))
-        val codeChallenge = Base64.encodeToString(challengeBytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
-        val state = Base64.encodeToString(ByteArray(16).also { SecureRandom().nextBytes(it) }, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
-
-        pendingCodeVerifier = codeVerifier
-        pendingClientId = cleanClientId
-        pendingState = state
-
-        val authUri = Uri.parse(AUTH_ENDPOINT).buildUpon()
-            .appendQueryParameter("client_id", cleanClientId)
-            .appendQueryParameter("redirect_uri", REDIRECT_URI)
-            .appendQueryParameter("response_type", "code")
-            .appendQueryParameter("scope", SCOPES)
-            .appendQueryParameter("code_challenge", codeChallenge)
-            .appendQueryParameter("code_challenge_method", "S256")
-            .appendQueryParameter("access_type", "offline")
-            .appendQueryParameter("prompt", "consent")
-            .appendQueryParameter("state", state)
-            .build()
-
-        CustomTabsIntent.Builder()
-            .setShowTitle(true)
-            .build()
-            .launchUrl(context, authUri)
+        val codeVerifier =
+            Base64.encodeToString(verifierBytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+        val challengeBytes =
+            MessageDigest.getInstance("SHA-256").digest(codeVerifier.toByteArray(Charsets.US_ASCII))
+        val codeChallenge =
+            Base64.encodeToString(challengeBytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+        val state = Base64.encodeToString(
+            ByteArray(16).also { SecureRandom().nextBytes(it) },
+            Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
+        )
+        return Triple(codeVerifier, codeChallenge, state)
     }
 
-    suspend fun handleRedirectUri(uri: Uri): Result<String> = withContext(Dispatchers.IO) {
+    private fun buildAuthUri(
+        clientId: String,
+        redirectUri: String,
+        codeChallenge: String,
+        state: String
+    ): Uri = Uri.parse(AUTH_ENDPOINT).buildUpon()
+        .appendQueryParameter("client_id", clientId)
+        .appendQueryParameter("redirect_uri", redirectUri)
+        .appendQueryParameter("response_type", "code")
+        .appendQueryParameter("scope", SCOPES)
+        .appendQueryParameter("code_challenge", codeChallenge)
+        .appendQueryParameter("code_challenge_method", "S256")
+        .appendQueryParameter("access_type", "offline")
+        .appendQueryParameter("prompt", "consent")
+        .appendQueryParameter("state", state)
+        .build()
+
+    private fun openBrowserUrl(context: Context, uri: Uri) {
+        try {
+            val customTabs = CustomTabsIntent.Builder()
+                .setShowTitle(true)
+                .build()
+            if (context !is android.app.Activity) {
+                customTabs.intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            customTabs.launchUrl(context, uri)
+        } catch (_: ActivityNotFoundException) {
+            val fallback = Intent(Intent.ACTION_VIEW, uri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(fallback)
+        }
+    }
+
+    /**
+     * Launches OAuth sign-in for an Android OAuth Client ID using custom URI scheme redirect.
+     * Result arrives via MainActivity intent -> handleRedirectUri().
+     */
+    fun launchOAuthSignIn(context: Context, clientId: String, clientSecret: String = "") {
+        val cleanClientId = clientId.trim()
+        val (codeVerifier, codeChallenge, state) = generatePkcePair()
+
+        prefs.edit()
+            .putString(KEY_PENDING_VERIFIER, codeVerifier)
+            .putString(KEY_PENDING_STATE, state)
+            .putString(KEY_PENDING_CLIENT_ID, cleanClientId)
+            .putString(KEY_PENDING_CLIENT_SECRET, clientSecret.trim())
+            .putString(KEY_PENDING_REDIRECT, REDIRECT_URI)
+            .apply()
+
+        val authUri = buildAuthUri(cleanClientId, REDIRECT_URI, codeChallenge, state)
+        openBrowserUrl(context, authUri)
+    }
+
+    /**
+     * Launches OAuth sign-in for a Desktop OAuth Client ID using a temporary loopback HTTP listener
+     * on `http://127.0.0.1:<port>/oauth2redirect` (RFC 8252 loopback).
+     */
+    suspend fun signInWithLoopback(
+        context: Context,
+        clientId: String,
+        clientSecret: String = ""
+    ): Result<OAuthSignInResult> = withContext(Dispatchers.IO) {
+        cancelPendingLoopback()
+        val cleanClientId = clientId.trim()
+        val cleanSecret = clientSecret.trim()
+        val (codeVerifier, codeChallenge, state) = generatePkcePair()
+
+        val server = runCatching {
+            ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).apply {
+                soTimeout = 180_000
+            }
+        }.getOrElse { err ->
+            return@withContext Result.failure(IllegalStateException("Could not start local OAuth listener: ${err.message}"))
+        }
+        activeLoopbackServer = server
+
+        val port = server.localPort
+        val redirectUri = "http://127.0.0.1:$port/oauth2redirect"
+        val authUri = buildAuthUri(cleanClientId, redirectUri, codeChallenge, state)
+
+        withContext(Dispatchers.Main) {
+            runCatching { openBrowserUrl(context, authUri) }
+        }.onFailure { err ->
+            runCatching { server.close() }
+            activeLoopbackServer = null
+            return@withContext Result.failure(IllegalStateException("Could not open browser: ${err.message}"))
+        }
+
+        val callbackUri: Uri = try {
+            server.accept().use { socket ->
+                val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
+                val requestLine = reader.readLine().orEmpty()
+                val rawPath = requestLine.split(" ").getOrNull(1).orEmpty()
+                val parsed = Uri.parse("http://127.0.0.1:$port$rawPath")
+                val hasError = !parsed.getQueryParameter("error").isNullOrBlank()
+                val html = if (hasError) {
+                    "<html><body style='font-family:sans-serif;text-align:center;padding:48px'><h2>Sign-in cancelled</h2><p>You can close this tab and return to Task Tracker.</p></body></html>"
+                } else {
+                    "<html><body style='font-family:sans-serif;text-align:center;padding:48px'><h2>Signed in to Task Tracker</h2><p>You can close this tab and return to the app.</p></body></html>"
+                }
+                val httpResp = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Length: ${html.toByteArray().size}\r\nConnection: close\r\n\r\n$html"
+                socket.getOutputStream().write(httpResp.toByteArray(Charsets.UTF_8))
+                socket.getOutputStream().flush()
+                parsed
+            }
+        } catch (_: SocketTimeoutException) {
+            return@withContext Result.failure(IllegalStateException("Sign-in timed out — please try again"))
+        } catch (err: Exception) {
+            return@withContext Result.failure(IllegalStateException("Sign-in cancelled (${err.message})"))
+        } finally {
+            runCatching { server.close() }
+            if (activeLoopbackServer == server) activeLoopbackServer = null
+        }
+
+        exchangeRedirectParameters(
+            uri = callbackUri,
+            expectedState = state,
+            codeVerifier = codeVerifier,
+            clientId = cleanClientId,
+            clientSecret = cleanSecret,
+            redirectUri = redirectUri
+        )
+    }
+
+    fun cancelPendingLoopback() {
+        runCatching { activeLoopbackServer?.close() }
+        activeLoopbackServer = null
+    }
+
+    suspend fun handleRedirectUri(uri: Uri): Result<OAuthSignInResult> = withContext(Dispatchers.IO) {
+        val expectedState = prefs.getString(KEY_PENDING_STATE, null)
+        val verifier = prefs.getString(KEY_PENDING_VERIFIER, null)
+        val clientId = prefs.getString(KEY_PENDING_CLIENT_ID, null)
+        val clientSecret = prefs.getString(KEY_PENDING_CLIENT_SECRET, "").orEmpty()
+        val redirectUri = prefs.getString(KEY_PENDING_REDIRECT, REDIRECT_URI) ?: REDIRECT_URI
+
+        val result = exchangeRedirectParameters(
+            uri = uri,
+            expectedState = expectedState,
+            codeVerifier = verifier,
+            clientId = clientId,
+            clientSecret = clientSecret,
+            redirectUri = redirectUri
+        )
+        clearPendingPkce()
+        result
+    }
+
+    private fun clearPendingPkce() {
+        prefs.edit()
+            .remove(KEY_PENDING_VERIFIER)
+            .remove(KEY_PENDING_STATE)
+            .remove(KEY_PENDING_CLIENT_ID)
+            .remove(KEY_PENDING_CLIENT_SECRET)
+            .remove(KEY_PENDING_REDIRECT)
+            .apply()
+    }
+
+    private fun exchangeRedirectParameters(
+        uri: Uri,
+        expectedState: String?,
+        codeVerifier: String?,
+        clientId: String?,
+        clientSecret: String,
+        redirectUri: String
+    ): Result<OAuthSignInResult> {
         val error = uri.getQueryParameter("error")
         if (!error.isNullOrBlank()) {
-            return@withContext Result.failure(
+            return Result.failure(
                 IllegalStateException(
-                    if (error == "access_denied") {
-                        "Access denied — add your Google account as a Test user on the OAuth consent screen"
-                    } else {
-                        "Google sign-in failed: $error"
+                    when (error) {
+                        "access_denied" ->
+                            "Access denied — add your Google account as a Test user on the OAuth consent screen"
+                        else -> "Google sign-in failed: $error"
                     }
                 )
             )
         }
         val state = uri.getQueryParameter("state")
-        if (pendingState != null && state != pendingState) {
-            return@withContext Result.failure(IllegalStateException("OAuth state mismatch"))
+        if (!expectedState.isNullOrBlank() && state != expectedState) {
+            return Result.failure(IllegalStateException("OAuth state mismatch — please try signing in again"))
         }
         val code = uri.getQueryParameter("code")
-            ?: return@withContext Result.failure(IllegalStateException("Missing authorization code"))
-        val verifier = pendingCodeVerifier
-            ?: return@withContext Result.failure(IllegalStateException("Missing PKCE verifier"))
-        val clientId = pendingClientId
-            ?: return@withContext Result.failure(IllegalStateException("Missing OAuth Client ID"))
+            ?: return Result.failure(IllegalStateException("Missing authorization code from Google"))
+        if (codeVerifier.isNullOrBlank()) {
+            return Result.failure(IllegalStateException("Missing PKCE verifier — please start sign-in from the app"))
+        }
+        if (clientId.isNullOrBlank()) {
+            return Result.failure(IllegalStateException("Missing OAuth Client ID"))
+        }
 
-        val form = FormBody.Builder()
+        val formBuilder = FormBody.Builder()
             .add("client_id", clientId)
             .add("code", code)
-            .add("code_verifier", verifier)
+            .add("code_verifier", codeVerifier)
             .add("grant_type", "authorization_code")
-            .add("redirect_uri", REDIRECT_URI)
-            .build()
+            .add("redirect_uri", redirectUri)
+        if (clientSecret.isNotBlank()) {
+            formBuilder.add("client_secret", clientSecret)
+        }
 
-        val req = Request.Builder().url(TOKEN_ENDPOINT).post(form).build()
-        runCatching {
+        val req = Request.Builder().url(TOKEN_ENDPOINT).post(formBuilder.build()).build()
+        return runCatching {
             httpClient.newCall(req).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
-                val obj = json.parseToJsonElement(body).jsonObject
+                val obj = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull()
                 if (!resp.isSuccessful) {
-                    val errDesc = obj["error_description"]?.jsonPrimitive?.content
-                        ?: obj["error"]?.jsonPrimitive?.content
-                        ?: "HTTP ${resp.code}"
-                    throw IllegalStateException("Token exchange failed: $errDesc")
+                    val errCode = obj?.get("error")?.jsonPrimitive?.content.orEmpty()
+                    val errDesc = obj?.get("error_description")?.jsonPrimitive?.content
+                        ?: errCode.ifBlank { "HTTP ${resp.code}" }
+                    val hint = if (errDesc.contains("client_secret", ignoreCase = true)) {
+                        " (Desktop/Web OAuth clients require your Client Secret in Setup, or use an Android OAuth Client ID)"
+                    } else ""
+                    throw IllegalStateException("Token exchange failed: $errDesc$hint")
                 }
-                val tok = obj["access_token"]?.jsonPrimitive?.content
+                val tok = obj?.get("access_token")?.jsonPrimitive?.content
                     ?: throw IllegalStateException("No access_token in response")
                 val exp = obj["expires_in"]?.jsonPrimitive?.content?.toLongOrNull() ?: 3500L
                 val ref = obj["refresh_token"]?.jsonPrimitive?.content
                 accessToken = tok
-                if (!ref.isNullOrBlank()) refreshToken = ref
+                if (!ref.isNullOrBlank()) {
+                    refreshToken = ref
+                    prefs.edit().putString(KEY_REFRESH_TOKEN, ref).apply()
+                }
                 tokenExpiresAtMs = System.currentTimeMillis() + (exp - 120L).coerceAtLeast(60L) * 1000L
-                pendingCodeVerifier = null
-                pendingState = null
-                tok
+                val email = fetchUserEmailBlocking(tok)
+                OAuthSignInResult(accessToken = tok, email = email)
             }
         }
     }
 
-    suspend fun refreshAccessTokenIfPossible(clientId: String): Boolean = withContext(Dispatchers.IO) {
-        val rt = refreshToken ?: return@withContext false
+    suspend fun fetchUserEmail(): String = withContext(Dispatchers.IO) {
+        val tok = accessToken ?: return@withContext ""
+        fetchUserEmailBlocking(tok)
+    }
+
+    private fun fetchUserEmailBlocking(tok: String): String = runCatching {
+        val req = Request.Builder()
+            .url(USERINFO_ENDPOINT)
+            .header("Authorization", "Bearer $tok")
+            .get()
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return@use ""
+            val obj = json.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
+            obj["email"]?.jsonPrimitive?.content.orEmpty()
+        }
+    }.getOrDefault("")
+
+    suspend fun refreshAccessTokenIfPossible(
+        clientId: String,
+        clientSecret: String = ""
+    ): Boolean = withContext(Dispatchers.IO) {
+        val rt = refreshToken ?: prefs.getString(KEY_REFRESH_TOKEN, null) ?: return@withContext false
         if (clientId.isBlank()) return@withContext false
-        val form = FormBody.Builder()
+        val formBuilder = FormBody.Builder()
             .add("client_id", clientId.trim())
             .add("refresh_token", rt)
             .add("grant_type", "refresh_token")
-            .build()
-        val req = Request.Builder().url(TOKEN_ENDPOINT).post(form).build()
+        if (clientSecret.isNotBlank()) {
+            formBuilder.add("client_secret", clientSecret.trim())
+        }
+        val req = Request.Builder().url(TOKEN_ENDPOINT).post(formBuilder.build()).build()
         runCatching {
             httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use false
+                if (!resp.isSuccessful) {
+                    if (resp.code == 400 || resp.code == 401) {
+                        val body = resp.body?.string().orEmpty()
+                        if (body.contains("invalid_grant", ignoreCase = true)) {
+                            refreshToken = null
+                            prefs.edit().remove(KEY_REFRESH_TOKEN).apply()
+                        }
+                    }
+                    return@use false
+                }
                 val obj = json.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
                 val tok = obj["access_token"]?.jsonPrimitive?.content ?: return@use false
                 val exp = obj["expires_in"]?.jsonPrimitive?.content?.toLongOrNull() ?: 3500L
@@ -167,10 +424,13 @@ class GoogleOAuthManager(
     }
 
     suspend fun signOut() = withContext(Dispatchers.IO) {
-        val tok = accessToken
+        cancelPendingLoopback()
+        val tok = accessToken ?: refreshToken
         accessToken = null
         refreshToken = null
         tokenExpiresAtMs = 0L
+        clearPendingPkce()
+        prefs.edit().remove(KEY_REFRESH_TOKEN).apply()
         if (!tok.isNullOrBlank()) {
             runCatching {
                 val form = FormBody.Builder().add("token", tok).build()

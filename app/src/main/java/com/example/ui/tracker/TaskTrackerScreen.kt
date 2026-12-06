@@ -29,6 +29,8 @@ import androidx.compose.material.icons.automirrored.outlined.Redo
 import androidx.compose.material.icons.automirrored.outlined.Undo
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Alarm
+import androidx.compose.material.icons.outlined.BookmarkAdd
+import androidx.compose.material.icons.outlined.CalendarToday
 import androidx.compose.material.icons.outlined.Clear
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -41,11 +43,17 @@ import androidx.compose.material.icons.outlined.Save
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.SwapVert
+import androidx.compose.material.icons.outlined.Timeline
+import androidx.compose.material.icons.outlined.ViewKanban
+import androidx.compose.material.icons.outlined.ViewList
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.DatePicker
+import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
@@ -54,10 +62,15 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -76,6 +89,7 @@ import com.example.R
 import com.example.model.SortColumn
 import com.example.model.TaskDateUtils
 import com.example.model.TaskItem
+import com.example.model.TrackerViewMode
 import com.example.ui.theme.StatusAmberBgDark
 import com.example.ui.theme.StatusAmberBgLight
 import com.example.ui.theme.StatusAmberTextDark
@@ -83,8 +97,11 @@ import com.example.ui.theme.StatusAmberTextLight
 import com.example.viewmodel.MainUiState
 import com.example.viewmodel.MainViewModel
 import java.io.File
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun TaskTrackerScreen(
     state: MainUiState,
@@ -97,6 +114,19 @@ fun TaskTrackerScreen(
     val dark = state.trackerDarkMode
     var editingTask by remember { mutableStateOf<TaskItem?>(null) }
     var showFiltersExpanded by remember { mutableStateOf(false) }
+    var filterDatePickerTarget by remember { mutableStateOf<String?>(null) }
+    var showSavePresetDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(state.pendingEditTaskId, state.allTasks) {
+        val pendingId = state.pendingEditTaskId
+        if (pendingId != null) {
+            val found = state.allTasks.firstOrNull { it.id == pendingId }
+            if (found != null) {
+                editingTask = found
+                viewModel.consumePendingEditTask()
+            }
+        }
+    }
 
     fun shareCsvExport() {
         val csv = viewModel.buildFilteredCsv()
@@ -285,6 +315,34 @@ fun TaskTrackerScreen(
                             )
                         }
 
+                        // View Switcher (List | Board | Timeline)
+                        SingleChoiceSegmentedButtonRow(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("tracker_view_mode_switcher")
+                        ) {
+                            TrackerViewMode.entries.forEachIndexed { idx, mode ->
+                                SegmentedButton(
+                                    selected = state.trackerViewMode == mode,
+                                    onClick = { viewModel.setTrackerViewMode(mode) },
+                                    shape = SegmentedButtonDefaults.itemShape(
+                                        index = idx,
+                                        count = TrackerViewMode.entries.size
+                                    ),
+                                    icon = {
+                                        val ic = when (mode) {
+                                            TrackerViewMode.LIST -> Icons.Outlined.ViewList
+                                            TrackerViewMode.BOARD -> Icons.Outlined.ViewKanban
+                                            TrackerViewMode.TIMELINE -> Icons.Outlined.Timeline
+                                        }
+                                        Icon(ic, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    }
+                                ) {
+                                    Text(mode.label)
+                                }
+                            }
+                        }
+
                         // Sync badge + Bulk actions if selected
                         if (state.drive.syncLabel.isNotBlank() || state.selectedTaskIds.isNotEmpty()) {
                             Row(
@@ -402,6 +460,55 @@ fun TaskTrackerScreen(
                                         modifier = Modifier.weight(1f)
                                     )
                                 }
+                                // From / To Date range filters
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    FilterChip(
+                                        selected = state.filters.fromDate.isNotEmpty(),
+                                        onClick = { filterDatePickerTarget = "from" },
+                                        label = {
+                                            Text(
+                                                if (state.filters.fromDate.isNotEmpty()) "From: ${state.filters.fromDate}" else "From date",
+                                                maxLines = 1
+                                            )
+                                        },
+                                        leadingIcon = { Icon(Icons.Outlined.CalendarToday, null, modifier = Modifier.size(15.dp)) },
+                                        trailingIcon = if (state.filters.fromDate.isNotEmpty()) {
+                                            {
+                                                Icon(
+                                                    Icons.Outlined.Close,
+                                                    contentDescription = "Clear from date",
+                                                    modifier = Modifier
+                                                        .size(15.dp)
+                                                        .clickable { viewModel.updateFilters { it.copy(fromDate = "") } }
+                                                )
+                                            }
+                                        } else null,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    FilterChip(
+                                        selected = state.filters.toDate.isNotEmpty(),
+                                        onClick = { filterDatePickerTarget = "to" },
+                                        label = {
+                                            Text(
+                                                if (state.filters.toDate.isNotEmpty()) "To: ${state.filters.toDate}" else "To date",
+                                                maxLines = 1
+                                            )
+                                        },
+                                        leadingIcon = { Icon(Icons.Outlined.CalendarToday, null, modifier = Modifier.size(15.dp)) },
+                                        trailingIcon = if (state.filters.toDate.isNotEmpty()) {
+                                            {
+                                                Icon(
+                                                    Icons.Outlined.Close,
+                                                    contentDescription = "Clear to date",
+                                                    modifier = Modifier
+                                                        .size(15.dp)
+                                                        .clickable { viewModel.updateFilters { it.copy(toDate = "") } }
+                                                )
+                                            }
+                                        } else null,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -412,14 +519,51 @@ fun TaskTrackerScreen(
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        TextButton(onClick = { showSavePresetDialog = true }) {
+                                            Icon(Icons.Outlined.BookmarkAdd, null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Save preset")
+                                        }
                                         TextButton(onClick = { viewModel.toggleSelectAllFiltered() }) {
                                             Text("Select all")
                                         }
                                         TextButton(onClick = { viewModel.clearFilters() }) {
-                                            Text("Reset filters")
+                                            Text("Reset")
                                         }
                                     }
+                                }
+                            }
+                        }
+
+                        // Saved Filter Presets strip
+                        if (state.filterPresets.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Presets:",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                state.filterPresets.forEach { preset ->
+                                    AssistChip(
+                                        onClick = { viewModel.applyFilterPreset(preset) },
+                                        label = { Text(preset.name) },
+                                        trailingIcon = {
+                                            Icon(
+                                                Icons.Outlined.Close,
+                                                contentDescription = "Delete preset ${preset.name}",
+                                                modifier = Modifier
+                                                    .size(15.dp)
+                                                    .clickable { viewModel.deleteFilterPreset(preset.id) }
+                                            )
+                                        }
+                                    )
                                 }
                             }
                         }
@@ -502,20 +646,52 @@ fun TaskTrackerScreen(
                     }
                 }
             } else {
-                items(state.filteredTasks, key = { it.id }) { task ->
-                    TaskItemCard(
-                        task = task,
-                        isSelected = task.id in state.selectedTaskIds,
-                        darkTheme = dark,
-                        statuses = state.choiceLists.statuses,
-                        onToggleSelect = { viewModel.toggleSelectTask(task.id) },
-                        onQuickStatusChange = { newStatus ->
-                            viewModel.updateTask(task.copy(status = newStatus))
-                        },
-                        onEdit = { editingTask = task },
-                        onRepeatWeekly = { viewModel.completeAndRepeatWeekly(task) },
-                        onDeleteToTrash = { viewModel.deleteTaskToTrash(task) }
-                    )
+                when (state.trackerViewMode) {
+                    TrackerViewMode.LIST -> {
+                        items(state.filteredTasks, key = { it.id }) { task ->
+                            TaskItemCard(
+                                task = task,
+                                isSelected = task.id in state.selectedTaskIds,
+                                darkTheme = dark,
+                                statuses = state.choiceLists.statuses,
+                                onToggleSelect = { viewModel.toggleSelectTask(task.id) },
+                                onQuickStatusChange = { newStatus ->
+                                    viewModel.updateTask(task.copy(status = newStatus))
+                                },
+                                onEdit = { editingTask = task },
+                                onRepeatWeekly = { viewModel.completeAndRepeatWeekly(task) },
+                                onDeleteToTrash = { viewModel.deleteTaskToTrash(task) }
+                            )
+                        }
+                    }
+                    TrackerViewMode.BOARD -> {
+                        item {
+                            KanbanBoardView(
+                                tasks = state.filteredTasks,
+                                statuses = state.choiceLists.statuses,
+                                darkTheme = dark,
+                                onAddTaskInStatus = { st -> editingTask = viewModel.addTaskWithStatus(st) },
+                                onMoveStatus = { task, nextStatus ->
+                                    viewModel.updateTask(task.copy(status = nextStatus))
+                                },
+                                onEdit = { editingTask = it },
+                                onRepeatWeekly = { viewModel.completeAndRepeatWeekly(it) },
+                                onDeleteToTrash = { viewModel.deleteTaskToTrash(it) }
+                            )
+                        }
+                    }
+                    TrackerViewMode.TIMELINE -> {
+                        item {
+                            FollowUpTimelineView(
+                                tasks = state.filteredTasks,
+                                darkTheme = dark,
+                                onMarkDone = { viewModel.markTaskDone(it) },
+                                onReschedule = { task, nextIso -> viewModel.rescheduleFollowUp(task, nextIso) },
+                                onEdit = { editingTask = it },
+                                onRepeatWeekly = { viewModel.completeAndRepeatWeekly(it) }
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -529,8 +705,62 @@ fun TaskTrackerScreen(
             isDriveConnected = state.drive.isSignedIn && state.drive.sheetId.isNotBlank(),
             onDismiss = { editingTask = null },
             onSave = { updated -> viewModel.updateTask(updated) },
-            onAttachFile = { id, name, mime, bytes ->
-                viewModel.attachDriveFileToTask(id, name, mime, bytes)
+            onAttachFile = { id, name, mime, bytes, onUploaded ->
+                viewModel.attachDriveFileToTask(id, name, mime, bytes, onUploaded)
+            }
+        )
+    }
+
+    filterDatePickerTarget?.let { target ->
+        val pickerState = rememberDatePickerState()
+        DatePickerDialog(
+            onDismissRequest = { filterDatePickerTarget = null },
+            confirmButton = {
+                TextButton(onClick = {
+                    val millis = pickerState.selectedDateMillis
+                    if (millis != null) {
+                        val iso = Instant.ofEpochMilli(millis)
+                            .atZone(ZoneOffset.UTC)
+                            .toLocalDate()
+                            .format(DateTimeFormatter.ISO_LOCAL_DATE)
+                        viewModel.updateFilters {
+                            if (target == "from") it.copy(fromDate = iso) else it.copy(toDate = iso)
+                        }
+                    }
+                    filterDatePickerTarget = null
+                }) { Text("OK") }
+            },
+            dismissButton = {
+                TextButton(onClick = { filterDatePickerTarget = null }) { Text("Cancel") }
+            }
+        ) {
+            DatePicker(state = pickerState)
+        }
+    }
+
+    if (showSavePresetDialog) {
+        var presetName by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showSavePresetDialog = false },
+            title = { Text("Save Filter Preset") },
+            text = {
+                OutlinedTextField(
+                    value = presetName,
+                    onValueChange = { presetName = it },
+                    label = { Text("Preset name") },
+                    placeholder = { Text("e.g. High Priority Open") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    viewModel.saveCurrentFilterPreset(presetName)
+                    showSavePresetDialog = false
+                }) { Text("Save") }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { showSavePresetDialog = false }) { Text("Cancel") }
             }
         )
     }
@@ -540,16 +770,34 @@ fun TaskTrackerScreen(
             onDismissRequest = { viewModel.dismissConflictDialog() },
             title = { Text("Sheet changed externally") },
             text = {
-                Text("This sheet changed in Google Drive since you loaded it (another tab, device, or person). Overwrite those changes with your edits?")
-            },
-            confirmButton = {
-                Button(onClick = { viewModel.resolveConflictOverwrite() }) {
-                    Text("Overwrite")
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "This sheet changed in Google Drive since you loaded it (another tab, device, or person). How would you like to resolve it?"
+                    )
+                    Button(
+                        onClick = { viewModel.resolveConflictMerge() },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Merge Both & Save (Recommended)")
+                    }
+                    OutlinedButton(
+                        onClick = { viewModel.resolveConflictReload() },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Reload from Drive (Discard local)")
+                    }
+                    OutlinedButton(
+                        onClick = { viewModel.resolveConflictOverwrite() },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Overwrite Drive with Local")
+                    }
                 }
             },
+            confirmButton = {},
             dismissButton = {
-                OutlinedButton(onClick = { viewModel.dismissConflictDialog() }) {
-                    Text("Keep local edits")
+                TextButton(onClick = { viewModel.dismissConflictDialog() }) {
+                    Text("Keep local & pause sync")
                 }
             }
         )

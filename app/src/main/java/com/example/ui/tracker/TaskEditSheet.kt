@@ -81,7 +81,7 @@ fun TaskEditBottomSheet(
     isDriveConnected: Boolean,
     onDismiss: () -> Unit,
     onSave: (TaskItem) -> Unit,
-    onAttachFile: (taskId: String, fileName: String, mimeType: String, bytes: ByteArray) -> Unit
+    onAttachFile: (taskId: String, fileName: String, mimeType: String, bytes: ByteArray, onUploaded: (String) -> Unit) -> Unit
 ) {
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -119,7 +119,10 @@ fun TaskEditBottomSheet(
                 }
                 val bytes = resolver.openInputStream(uri)?.use { it.readBytes() } ?: ByteArray(0)
                 if (bytes.isNotEmpty()) {
-                    onAttachFile(task.id, fileName, mime, bytes)
+                    onAttachFile(task.id, fileName, mime, bytes) { entry ->
+                        val nextText = if (delivField.text.isBlank()) entry else "${delivField.text}\n$entry"
+                        delivField = TextFieldValue(nextText, TextRange(nextText.length))
+                    }
                 }
             }
         }
