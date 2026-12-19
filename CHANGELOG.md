@@ -3,8 +3,28 @@
 All notable changes to Daily Task Tracker. Version is shown in the app header
 (`APP_VERSION` in `index.html`) and in `README.md`.
 
-Rule for every release: bump `APP_VERSION`, the README version section, and
+Rule for every release: bump `versionName` in `app/build.gradle.kts`, `AppReleaseNotes`, and
 this file in the same commit.
+
+## 2.3.0 — 2026-12-20
+
+- **Bulletproof NovaPad ↔ Google Sheets Two-Way Sync:**
+  - Replaced stale `currentPrefs` side-effect with eagerly collected `prefsState` and passed `sheetIdOverride` + `preloadedTabs` directly on connect/create so first-time sync never aborts or writes to a previous sheet.
+  - Decoupled `novaSyncDebounceJob` from network execution using a coroutine `Mutex` so typing never cancels an in-flight HTTP push.
+  - Fixed `NovaPadScreen` keystroke drops by gating editor sync on `LaunchedEffect(activeTab?.id, state.novaRemoteVersion)`.
+  - Added Room `Migration(1, 2)` persisting `updatedAt` on `NovaTabEntity` and `TaskEntity`.
+  - Fixed `isDefaultSeedTabs()` `"Welcome"` tab trap so user notes in `"Welcome"` are never overwritten.
+  - Implemented Web-compatible 45,000-char native Google Sheets chunking (`A:E` with `Tab ID` + `__partXofN`) and truncation-prefix guard.
+  - Added Drive `modifiedTime` change detection (9s on NovaPad, 30s on Tracker) to cut Sheets read quota by >90% and silently pull remote Task updates on resume/poll.
+  - Added `ConnectivityManager.NetworkCallback` to auto-flush dirty Tasks and Notes on reconnect.
+  - Cleared session/sheet caches on sign-out and sheet switching, added 401 retry and orphan-file trashing for Drive note mirrors, and surfaced sync errors on the always-visible status pill.
+- **Task Log, Backup & Auth Hardening:**
+  - Switched `Task Log` writes to `valueInputOption=RAW` with `A2:K` (`Task ID` + `Updated`), single-read `saveTasksSafe()`, ID-based `mergeTasks()`, and deterministic `DD/MM/YYYY` + ISO date parsing.
+  - Removed hardcoded `insertSheetIndex: 9` from `snapshotVersion()` and added millisecond+random backup names.
+  - Added OAuth refresh `Mutex`, Play Services 401 token clearing (`GoogleAuthUtil.clearToken`), Android Keystore AES-256-GCM encryption for `refresh_token`, and Android backup exclusion rules (`backup_rules.xml`, `data_extraction_rules.xml`).
+- **NovaPad & Tracker UX:**
+  - Added interactive one-tap Conflict Resolver banner (`Keep Mobile` / `Keep Web` / `Both`), pinned Sync status pill, aligned wrapped line numbers, expanded editor tap area, coalesced Undo, escaped Markdown HTML export, and a compact mobile formatting bar.
+  - Hardened `RichTextMarkdown` (`[label](email)`, balanced URL parentheses, `__dunder__` protection), added UTF-8 BOM + CSV formula neutralization, fixed `ChoiceDropdownField` `PrimaryNotEditable`, removed dead `dayQuickDraft` from `activeDraftCount`, and anonymized demo data.
 
 ## 1.3.0 — 2026-10-26
 

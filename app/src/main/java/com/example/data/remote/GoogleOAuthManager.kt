@@ -9,7 +9,10 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.util.Base64
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
 import androidx.browser.customtabs.CustomTabsIntent
+import com.google.android.gms.auth.GoogleAuthUtil
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.AuthorizationResult
 import com.google.android.gms.auth.api.identity.Identity
@@ -19,7 +22,14 @@ import com.google.android.gms.common.api.Scope
 import com.google.android.gms.tasks.Task
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -80,6 +90,8 @@ class GoogleOAuthManager(
         private const val KEY_PENDING_REDIRECT = "pending_redirect"
         private const val KEY_REFRESH_TOKEN = "refresh_token"
         private const val KEY_NATIVE_AUTH_ACTIVE = "native_auth_active"
+        private const val KEYSTORE_ALIAS = "tasker_oauth_refresh_aes_key"
+        private const val ENC_PREFIX = "enc_v1:"
 
         private val NATIVE_SCOPE_URIS = listOf(
             "https://www.googleapis.com/auth/spreadsheets",
@@ -130,12 +142,14 @@ class GoogleOAuthManager(
         }.getOrDefault("Unavailable")
     }
 
+    private val refreshMutex = Mutex()
+
     @Volatile
     var accessToken: String? = null
         private set
 
     @Volatile
-    var refreshToken: String? = prefs.getString(KEY_REFRESH_TOKEN, null)
+    var refreshToken: String? = loadStoredRefreshToken()
         private set
 
     @Volatile
@@ -144,6 +158,62 @@ class GoogleOAuthManager(
 
     @Volatile
     private var activeLoopbackServer: ServerSocket? = null
+
+    private fun getOrCreateSecretKey(): SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey)?.let { return it }
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        val spec = KeyGenParameterSpec.Builder(
+            KEYSTORE_ALIAS,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .build()
+        gen.init(spec)
+        return gen.generateKey()
+    }
+
+    private fun encryptSecret(plain: String): String = runCatching {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateSecretKey())
+        val iv = cipher.iv
+        val ct = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+        val combined = ByteArray(iv.size + ct.size)
+        System.arraycopy(iv, 0, combined, 0, iv.size)
+        System.arraycopy(ct, 0, combined, iv.size, ct.size)
+        ENC_PREFIX + Base64.encodeToString(combined, Base64.NO_WRAP)
+    }.getOrDefault(plain)
+
+    private fun decryptSecret(stored: String?): String? {
+        if (stored.isNullOrBlank()) return null
+        if (!stored.startsWith(ENC_PREFIX)) return stored
+        return runCatching {
+            val raw = Base64.decode(stored.removePrefix(ENC_PREFIX), Base64.NO_WRAP)
+            if (raw.size <= 12) return null
+            val iv = raw.copyOfRange(0, 12)
+            val ct = raw.copyOfRange(12, raw.size)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, getOrCreateSecretKey(), GCMParameterSpec(128, iv))
+            String(cipher.doFinal(ct), Charsets.UTF_8)
+        }.getOrNull()
+    }
+
+    private fun loadStoredRefreshToken(): String? {
+        val raw = prefs.getString(KEY_REFRESH_TOKEN, null) ?: return null
+        val decoded = decryptSecret(raw)
+        if (decoded != null && !raw.startsWith(ENC_PREFIX)) {
+            // Migrate legacy plaintext token to encrypted storage
+            prefs.edit().putString(KEY_REFRESH_TOKEN, encryptSecret(decoded)).apply()
+        }
+        return decoded
+    }
+
+    private fun persistRefreshToken(token: String) {
+        refreshToken = token
+        prefs.edit().putString(KEY_REFRESH_TOKEN, encryptSecret(token)).apply()
+    }
 
     fun hasValidToken(): Boolean {
         val tok = accessToken ?: return false
@@ -261,10 +331,18 @@ class GoogleOAuthManager(
 
     /**
      * Silently refreshes the access token using Google Play Services when no UI resolution is required.
+     * When [forceInvalidateCurrentToken] is true (e.g. after HTTP 401), clears the cached token first
+     * so Play Services fetches a fresh token instead of returning the expired one.
      */
-    suspend fun refreshNativeTokenSilently(): Boolean = withContext(Dispatchers.IO) {
+    suspend fun refreshNativeTokenSilently(forceInvalidateCurrentToken: Boolean = false): Boolean = withContext(Dispatchers.IO) {
         if (!isUsingNativeAuthSession()) return@withContext false
         runCatching {
+            val staleTok = accessToken
+            if (forceInvalidateCurrentToken && !staleTok.isNullOrBlank()) {
+                runCatching { GoogleAuthUtil.clearToken(appContext, staleTok) }
+                accessToken = null
+                tokenExpiresAtMs = 0L
+            }
             val authResult = Identity.getAuthorizationClient(appContext)
                 .authorize(buildNativeAuthRequest())
                 .awaitResult()
@@ -519,8 +597,7 @@ class GoogleOAuthManager(
                 accessToken = tok
                 prefs.edit().putBoolean(KEY_NATIVE_AUTH_ACTIVE, false).apply()
                 if (!ref.isNullOrBlank()) {
-                    refreshToken = ref
-                    prefs.edit().putString(KEY_REFRESH_TOKEN, ref).apply()
+                    persistRefreshToken(ref)
                 }
                 tokenExpiresAtMs = System.currentTimeMillis() + (exp - 120L).coerceAtLeast(60L) * 1000L
                 val email = fetchUserEmailBlocking(tok)
@@ -549,42 +626,48 @@ class GoogleOAuthManager(
 
     suspend fun refreshAccessTokenIfPossible(
         clientId: String,
-        clientSecret: String = ""
-    ): Boolean = withContext(Dispatchers.IO) {
-        if (isUsingNativeAuthSession()) {
-            return@withContext refreshNativeTokenSilently()
-        }
-        val rt = refreshToken ?: prefs.getString(KEY_REFRESH_TOKEN, null) ?: return@withContext false
-        val cleanId = sanitizeClientId(clientId)
-        if (cleanId.isBlank()) return@withContext false
-        val formBuilder = FormBody.Builder()
-            .add("client_id", cleanId)
-            .add("refresh_token", rt)
-            .add("grant_type", "refresh_token")
-        if (clientSecret.isNotBlank()) {
-            formBuilder.add("client_secret", clientSecret.trim())
-        }
-        val req = Request.Builder().url(TOKEN_ENDPOINT).post(formBuilder.build()).build()
-        runCatching {
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    if (resp.code == 400 || resp.code == 401) {
-                        val body = resp.body?.string().orEmpty()
-                        if (body.contains("invalid_grant", ignoreCase = true)) {
-                            refreshToken = null
-                            prefs.edit().remove(KEY_REFRESH_TOKEN).apply()
-                        }
-                    }
-                    return@use false
-                }
-                val obj = json.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
-                val tok = obj["access_token"]?.jsonPrimitive?.content ?: return@use false
-                val exp = obj["expires_in"]?.jsonPrimitive?.content?.toLongOrNull() ?: 3500L
-                accessToken = tok
-                tokenExpiresAtMs = System.currentTimeMillis() + (exp - 120L).coerceAtLeast(60L) * 1000L
-                true
+        clientSecret: String = "",
+        forceInvalidateCurrentToken: Boolean = false
+    ): Boolean = refreshMutex.withLock {
+        withContext(Dispatchers.IO) {
+            if (!forceInvalidateCurrentToken && hasValidToken()) {
+                return@withContext true
             }
-        }.getOrDefault(false)
+            if (isUsingNativeAuthSession()) {
+                return@withContext refreshNativeTokenSilently(forceInvalidateCurrentToken)
+            }
+            val rt = refreshToken ?: loadStoredRefreshToken() ?: return@withContext false
+            val cleanId = sanitizeClientId(clientId)
+            if (cleanId.isBlank()) return@withContext false
+            val formBuilder = FormBody.Builder()
+                .add("client_id", cleanId)
+                .add("refresh_token", rt)
+                .add("grant_type", "refresh_token")
+            if (clientSecret.isNotBlank()) {
+                formBuilder.add("client_secret", clientSecret.trim())
+            }
+            val req = Request.Builder().url(TOKEN_ENDPOINT).post(formBuilder.build()).build()
+            runCatching {
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        if (resp.code == 400 || resp.code == 401) {
+                            val body = resp.body?.string().orEmpty()
+                            if (body.contains("invalid_grant", ignoreCase = true)) {
+                                refreshToken = null
+                                prefs.edit().remove(KEY_REFRESH_TOKEN).apply()
+                            }
+                        }
+                        return@use false
+                    }
+                    val obj = json.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
+                    val tok = obj["access_token"]?.jsonPrimitive?.content ?: return@use false
+                    val exp = obj["expires_in"]?.jsonPrimitive?.content?.toLongOrNull() ?: 3500L
+                    accessToken = tok
+                    tokenExpiresAtMs = System.currentTimeMillis() + (exp - 120L).coerceAtLeast(60L) * 1000L
+                    true
+                }
+            }.getOrDefault(false)
+        }
     }
 
     suspend fun signOut() = withContext(Dispatchers.IO) {

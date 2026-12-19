@@ -484,7 +484,11 @@ fun WorkspaceSettingsBottomSheet(
     val clipboard = LocalClipboardManager.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-    var activeTab by remember { mutableStateOf(SettingsSheetTab.APPEARANCE) }
+    var activeTab by remember {
+        mutableStateOf(
+            if (!isSignedIn || currentSheetId.isBlank()) SettingsSheetTab.DRIVE else SettingsSheetTab.APPEARANCE
+        )
+    }
     var clientIdInput by remember(currentClientId) { mutableStateOf(currentClientId) }
     var clientSecretInput by remember(currentClientSecret) { mutableStateOf(currentClientSecret) }
     var flowMode by remember(currentFlowMode) { mutableStateOf(currentFlowMode) }

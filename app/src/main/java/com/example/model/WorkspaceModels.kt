@@ -182,8 +182,7 @@ data class WorkspaceDrafts(
         get() = listOf(
             hasTaskCreateDraft,
             hasPlanCreateDraft,
-            tableQuickDraft.hasContent(),
-            dayQuickDraft.hasContent()
+            tableQuickDraft.hasContent()
         ).count { it }
 }
 
@@ -196,9 +195,23 @@ data class ReleaseNoteEntry(
 )
 
 object AppReleaseNotes {
-    const val CURRENT_VERSION = "2.2.0"
+    const val CURRENT_VERSION = "2.3.0"
 
     val entries: List<ReleaseNoteEntry> = listOf(
+        ReleaseNoteEntry(
+            version = "2.3.0",
+            date = "2026-12-20",
+            headline = "Bulletproof Web ↔ Android Sync, Native Chunking & NovaPad Polish",
+            summary = "Eliminates Notepad sync stalls, keystroke drops, and Google Sheets quota errors while keeping full two-way compatibility with Daily Task Tracker Web.",
+            highlights = listOf(
+                "Eager DataStore preferences and Mutex-protected sync queue prevent cancelled pushes, stale sheet IDs, and dropped keystrokes while typing.",
+                "Drive modifiedTime change detection cuts Sheets polling quota by >90% and silently refreshes Tasks and Notes on resume or network reconnect.",
+                "Native Google Sheets chunking (A:E with Tab ID) preserves notes over 45,000 characters without truncation, and Room v2 persists tab/task timestamps across restarts.",
+                "Task Log writes now use RAW mode (preventing formula corruption) with stable Task IDs in Column J and safe backup snapshots on fresh sheets.",
+                "Added one-tap Conflict Resolver banner, always-visible Sync status pill, aligned wrapped line numbers, and a mobile formatting bar in NovaPad.",
+                "Hardened OAuth token refresh with Play Services 401 token clearing, Keystore AES-256-GCM encryption, and backup exclusion rules."
+            )
+        ),
         ReleaseNoteEntry(
             version = "2.2.0",
             date = "2026-12-11",

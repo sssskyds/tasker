@@ -619,7 +619,10 @@ fun ChoiceDropdownField(
             singleLine = true,
             trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
             modifier = Modifier
-                .menuAnchor(MenuAnchorType.PrimaryEditable, enabled = true)
+                .menuAnchor(
+                    if (allowCustom) MenuAnchorType.PrimaryEditable else MenuAnchorType.PrimaryNotEditable,
+                    enabled = true
+                )
                 .fillMaxWidth()
         )
         ExposedDropdownMenu(

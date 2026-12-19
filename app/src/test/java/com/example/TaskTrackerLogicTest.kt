@@ -634,7 +634,71 @@ class TaskTrackerLogicTest {
         assertTrue(renameResult.changedLocally)
         assertFalse(renameResult.shouldPush)
     }
+
+    @Test
+    fun v230SyncAndDateFixesWorkAsSpecified() {
+        // Bug A-05: real user notes in "Welcome" tab (< 4000 chars) are NOT treated as pristine seed
+        val editedWelcome = listOf(
+            com.example.model.NovaTab(
+                id = "w1",
+                name = "Welcome",
+                langId = NovaLanguage.MARKDOWN.id,
+                content = "My real meeting notes for Q4",
+                savedContent = "My real meeting notes for Q4"
+            )
+        )
+        assertFalse(com.example.util.NovaSyncMerger.isDefaultSeedTabs(editedWelcome))
+        val defaultWelcome = listOf(
+            com.example.model.NovaTab(
+                id = "w2",
+                name = "Welcome",
+                langId = NovaLanguage.MARKDOWN.id,
+                content = com.example.model.NovaDefaults.WELCOME_CONTENT,
+                savedContent = com.example.model.NovaDefaults.WELCOME_CONTENT
+            )
+        )
+        assertTrue(com.example.util.NovaSyncMerger.isDefaultSeedTabs(defaultWelcome))
+
+        // Bug A-07: native 45,000-char Google Sheets chunking round-trip
+        val longContent = "A".repeat(45_000) + "B".repeat(5_000)
+        val longTabs = listOf(
+            com.example.model.NovaTab(
+                id = "tab-long",
+                name = "BigNote.md",
+                langId = NovaLanguage.MARKDOWN.id,
+                content = longContent,
+                savedContent = longContent,
+                updatedAt = "2026-12-20T00:00:00Z"
+            )
+        )
+        val (encodedRows, chunked) = com.example.util.NovaSyncMerger.encodeNovaTabsToSheetRows(longTabs)
+        assertTrue(chunked)
+        assertEquals(3, encodedRows.size) // header + 2 chunks
+        val (decodedTabs, latestTs) = com.example.util.NovaSyncMerger.decodeNovaSheetRows(encodedRows.drop(1))
+        assertEquals(1, decodedTabs.size)
+        assertEquals("BigNote.md", decodedTabs[0].name)
+        assertEquals("tab-long", decodedTabs[0].id)
+        assertEquals(longContent, decodedTabs[0].content)
+        assertEquals("2026-12-20T00:00:00Z", latestTs)
+
+        // Feature 1: conflict marker resolution
+        val conflicted = "top\n<<<<<<< Mobile\nmobile edit\n=======\nweb edit\n>>>>>>> Web\nbottom"
+        assertTrue(com.example.util.NovaSyncMerger.hasConflictMarkers(conflicted))
+        assertEquals("top\nmobile edit\nbottom", com.example.util.NovaSyncMerger.resolveConflictMarkers(conflicted, "mobile"))
+        assertEquals("top\nweb edit\nbottom", com.example.util.NovaSyncMerger.resolveConflictMarkers(conflicted, "web"))
+        assertEquals("top\nmobile edit\nweb edit\nbottom", com.example.util.NovaSyncMerger.resolveConflictMarkers(conflicted, "both"))
+
+        // Bug A-14: deterministic date parsing & ID-based task merge
+        assertEquals("2026-12-19", TaskDateUtils.normalizeIso("19/12/2026"))
+        assertEquals("2026-12-19", TaskDateUtils.normalizeIso("2026-12-19T14:30:00Z"))
+        val remoteTask = TaskItem(id = "task-123", date = "2026-12-19", description = "Old desc", updatedAt = "2026-12-19T10:00:00Z")
+        val localEdited = TaskItem(id = "task-123", date = "2026-12-20", description = "New desc", updatedAt = "2026-12-19T12:00:00Z")
+        val mergedTasks = TaskDateUtils.mergeTasks(listOf(remoteTask), listOf(localEdited))
+        assertEquals(1, mergedTasks.size)
+        assertEquals("New desc", mergedTasks[0].description)
+    }
 }
+
 
 
 

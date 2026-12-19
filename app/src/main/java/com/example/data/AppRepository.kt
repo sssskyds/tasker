@@ -133,11 +133,11 @@ class AppRepository(
                 id = "demo_1",
                 date = "2026-07-23",
                 status = "In Progress",
-                customer = "Valeo",
-                project = "Rear lamp RCL",
-                ic = "E522.59",
-                description = "Debug **LIN communication drop** during thermal cycling. Test report shared at https://drive.google.com/file/d/demo123 — follow up with hardware team.",
-                deliverables = "Test report: https://drive.google.com/file/d/demo123\nSchematic review notes — mail to fae-support@elmos.com",
+                customer = "Client Alpha",
+                project = "Lighting Controller Rev A",
+                ic = "Module-X1",
+                description = "Debug **LIN communication drop** during thermal cycling — follow up with hardware team.",
+                deliverables = "Test report v1\nSchematic review notes",
                 priority = "High",
                 followUp = "2026-07-27",
                 sortOrder = 0
@@ -146,11 +146,11 @@ class AppRepository(
                 id = "demo_2",
                 date = "2026-07-22",
                 status = "Done",
-                customer = "Lumax",
-                project = "DRL dimming",
-                ic = "E524.33",
+                customer = "Client Beta",
+                project = "Dimming Curve Validation",
+                ic = "Module-X2",
                 description = "Shared updated *dimming curve* config.",
-                deliverables = "Config file v2 + app note www.elmos.com/e52433-appnote",
+                deliverables = "Config file v2 + application note",
                 priority = "Medium",
                 followUp = "",
                 sortOrder = 1
@@ -159,9 +159,9 @@ class AppRepository(
                 id = "demo_3",
                 date = "2026-07-21",
                 status = "Planned",
-                customer = "Mahindra",
-                project = "Ultrasonic park assist",
-                ic = "E523.52",
+                customer = "Client Gamma",
+                project = "Sensor Evaluation Kit",
+                ic = "Module-X3",
                 description = "Prepare __demo board__ for customer visit.",
                 deliverables = "",
                 priority = "High",
@@ -171,8 +171,8 @@ class AppRepository(
         )
         val demoLists = ChoiceLists(
             statuses = ChoiceLists.DEFAULT_STATUSES,
-            customers = listOf("Valeo", "Lumax", "Mahindra", "Uno Minda", "Varroc"),
-            ics = listOf("E522.59", "E524.33", "E523.52", "Pico 2W"),
+            customers = listOf("Client Alpha", "Client Beta", "Client Gamma", "Client Delta"),
+            ics = listOf("Module-X1", "Module-X2", "Module-X3", "Eval Board"),
             priorities = ChoiceLists.DEFAULT_PRIORITIES
         )
         return demoTasks to demoLists

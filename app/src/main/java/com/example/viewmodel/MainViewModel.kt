@@ -4,6 +4,10 @@ import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.content.IntentSender
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -15,6 +19,7 @@ import com.example.data.remote.GoogleOAuthManager
 import com.example.data.remote.NativeAuthOutcome
 import com.example.data.remote.OAuthSignInResult
 import com.example.data.remote.SaveTasksOutcome
+import com.example.data.remote.SheetTabMeta
 import com.example.model.AppColorMode
 import com.example.model.CalendarEntryKind
 import com.example.model.ChoiceLists
@@ -42,6 +47,7 @@ import com.example.model.WorkspaceDrafts
 import com.example.model.WorkspaceSettings
 import com.example.util.FindMatch
 import com.example.util.NovaEngine
+import com.example.util.NovaSyncMerger
 import com.example.util.NovaSyncMeta
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -58,6 +64,8 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.time.Instant
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
@@ -124,7 +132,10 @@ data class MainUiState(
     val novaSaving: Boolean = false,
     val novaFind: NovaFindState = NovaFindState(),
     val novaCanUndo: Boolean = false,
-    val novaCanRedo: Boolean = false
+    val novaCanRedo: Boolean = false,
+    val novaRemoteVersion: Long = 0L,
+    val novaSyncError: String? = null,
+    val remoteTasksAvailable: Boolean = false
 ) {
     val activeNovaTab: NovaTab? get() = novaTabs.getOrNull(activeNovaIndex)
     val activeNovaStats: NovaDocumentStats
@@ -164,6 +175,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _novaSaveLabel = MutableStateFlow("All changes saved")
     private val _novaSaving = MutableStateFlow(false)
     private val _novaFind = MutableStateFlow(NovaFindState())
+    private val _novaRemoteVersion = MutableStateFlow(0L)
+    private val _novaSyncError = MutableStateFlow<String?>(null)
+    private val _remoteTasksAvailable = MutableStateFlow(false)
 
     private val taskUndoStack = ArrayDeque<List<TaskItem>>()
     private val taskRedoStack = ArrayDeque<List<TaskItem>>()
@@ -172,6 +186,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val novaUndoStacks = mutableMapOf<String, ArrayDeque<String>>()
     private val novaRedoStacks = mutableMapOf<String, ArrayDeque<String>>()
     private val _novaUndoRedo = MutableStateFlow(false to false)
+    private var lastNovaUndoRecordMs = 0L
 
     private enum class NovaSyncReason {
         CONNECT,
@@ -186,20 +201,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var novaAutoSaveJob: Job? = null
     private var novaSyncDebounceJob: Job? = null
     private var novaPollingJob: Job? = null
-    private var novaSyncInFlight = false
-    private var novaPendingSyncReason: NovaSyncReason? = null
+    private val novaSyncMutex = Mutex()
+    @Volatile private var novaSyncInFlight = false
+    @Volatile private var novaPendingSyncReason: NovaSyncReason? = null
     private var novaEditSeq = 0L
     private var novaLocalDirty = false
     private var novaBaseSheetId = ""
     private var novaBaseTabs: List<NovaTab>? = null
     private var novaBaseUpdatedAt: String? = null
+    private var lastKnownSheetModifiedTime: String? = null
+    private var novaConsecutiveFailures = 0
     private var lastNovaFocusSyncMs = 0L
     private var isAppForeground = true
     private var lastSnapshotMs = 0L
     private var needsSnapshot = false
     private var editRev = 0
     private var untitledSeq = 1
-    private var currentPrefs = StoredAppPreferences()
+    private var connectivityCallback: ConnectivityManager.NetworkCallback? = null
+
+    private val prefsState: StateFlow<StoredAppPreferences> = repo.preferencesFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = StoredAppPreferences()
+    )
+    private val currentPrefs: StoredAppPreferences get() = prefsState.value
 
     private val baseDataFlow = combine(
         repo.tasksFlow,
@@ -262,7 +287,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _novaSaveLabel,
         _novaSaving,
         _novaFind,
-        _novaUndoRedo
+        _novaUndoRedo,
+        _novaRemoteVersion,
+        _novaSyncError,
+        _remoteTasksAvailable
     ) { arr ->
         @Suppress("UNCHECKED_CAST")
         NovaUiBundle(
@@ -273,7 +301,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             saveLabel = arr[4] as String,
             saving = arr[5] as Boolean,
             find = arr[6] as NovaFindState,
-            undoRedo = arr[7] as Pair<Boolean, Boolean>
+            undoRedo = arr[7] as Pair<Boolean, Boolean>,
+            remoteVersion = arr[8] as Long,
+            syncError = arr[9] as String?,
+            remoteTasksAvailable = arr[10] as Boolean
         )
     }
 
@@ -283,7 +314,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         dialogsFlow,
         novaUiFlow
     ) { base, meta, dialogs, nova ->
-        currentPrefs = base.prefs
         val filtered = filterAndSortTasks(base.tasks, meta.filters)
         val kpis = computeKpis(base.tasks)
         val mergedVersions = if (meta.drive.isSignedIn && meta.drive.sheetId.isNotBlank() && dialogs.versions.isNotEmpty()) {
@@ -336,7 +366,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             novaSaving = nova.saving,
             novaFind = nova.find,
             novaCanUndo = nova.undoRedo.first,
-            novaCanRedo = nova.undoRedo.second
+            novaCanRedo = nova.undoRedo.second,
+            novaRemoteVersion = nova.remoteVersion,
+            novaSyncError = nova.syncError,
+            remoteTasksAvailable = nova.remoteTasksAvailable
         )
     }.stateIn(
         scope = viewModelScope,
@@ -345,13 +378,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     init {
+        registerNetworkReconnectCallback()
         viewModelScope.launch {
             val prefs = repo.preferencesFlow.first()
-            currentPrefs = prefs
             applyOpeningView(prefs.workspaceSettings.defaultOpeningView)
             val tabs = repo.ensureDefaultNovaTabIfEmpty()
             _novaTabs.value = tabs
             _activeNovaIndex.value = prefs.novaActiveTabIndex.coerceIn(0, (tabs.size - 1).coerceAtLeast(0))
+            _novaRemoteVersion.update { it + 1L }
             untitledSeq = prefs.novaUntitledSeq
             val savedMeta = prefs.novaSyncMeta
             if (savedMeta.sheetId.isNotBlank()) {
@@ -364,6 +398,48 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             restoreSavedGoogleSession(prefs)
             startNovaLivePollingLoop()
         }
+    }
+
+    private fun registerNetworkReconnectCallback() {
+        runCatching {
+            val cm = getApplication<Application>().getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return
+            val req = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    viewModelScope.launch {
+                        val prefs = currentPrefs
+                        if (prefs.signedOutExplicitly || prefs.connectedSheetId.isBlank()) return@launch
+                        if (!repo.oauth.hasValidToken() && repo.oauth.hasAnyRestorableSession()) {
+                            val refreshed = repo.oauth.refreshAccessTokenIfPossible(prefs.oauthClientId, prefs.oauthClientSecret)
+                            if (refreshed) {
+                                _driveRuntime.update { it.copy(isSignedIn = true, sessionExpired = false) }
+                            }
+                        }
+                        if (repo.oauth.accessToken == null) return@launch
+                        if (_driveRuntime.value.isDirty) {
+                            saveToDrive(manual = false)
+                        }
+                        requestNovaSync(NovaSyncReason.FOCUS)
+                    }
+                }
+            }
+            cm.registerNetworkCallback(req, cb)
+            connectivityCallback = cb
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        connectivityCallback?.let { cb ->
+            runCatching {
+                val cm = getApplication<Application>().getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                cm?.unregisterNetworkCallback(cb)
+            }
+        }
+        connectivityCallback = null
     }
 
     private fun applyOpeningView(openingView: DefaultOpeningView) {
@@ -436,7 +512,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 now - lastNovaFocusSyncMs > 2500L
             ) {
                 lastNovaFocusSyncMs = now
-                syncNovaWithSheet(NovaSyncReason.FOCUS)
+                checkRemoteUpdatesAndSync(NovaSyncReason.FOCUS)
             }
         }
     }
@@ -449,7 +525,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             viewModelScope.launch {
                 val tabs = _novaTabs.value
                 repo.saveNovaTabsLocally(tabs)
-                syncNovaWithSheet(NovaSyncReason.EDIT)
+                requestNovaSync(NovaSyncReason.EDIT)
             }
         }
     }
@@ -467,9 +543,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val now = System.currentTimeMillis()
             if (now - lastNovaFocusSyncMs > 1500L) {
                 lastNovaFocusSyncMs = now
-                viewModelScope.launch {
-                    syncNovaWithSheet(NovaSyncReason.TAB_OPEN)
-                }
+                requestNovaSync(NovaSyncReason.TAB_OPEN)
             }
         }
     }
@@ -1077,8 +1151,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun buildFilteredCsv(): String {
         val cols = listOf("Date", "Status", "Customer", "Project", "IC", "Description", "Deliverables", "Priority", "FollowUp")
-        fun escCsv(v: String): String =
-            if (v.any { it == ',' || it == '"' || it == '\n' }) "\"${v.replace("\"", "\"\"")}\"" else v
+        fun escCsv(raw: String): String {
+            val safe = if (raw.isNotEmpty() && raw[0] in charArrayOf('=', '+', '-', '@', '\t', '\r')) "'$raw" else raw
+            return if (safe.any { it == ',' || it == '"' || it == '\n' || it == '\r' }) {
+                "\"${safe.replace("\"", "\"\"")}\""
+            } else safe
+        }
         val header = cols.joinToString(",")
         val body = uiState.value.filteredTasks.joinToString("\n") { t ->
             listOf(
@@ -1086,7 +1164,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 t.description, t.deliverables, t.priority, t.followUp
             ).joinToString(",") { escCsv(it) }
         }
-        return "$header\n$body"
+        return "\uFEFF$header\n$body"
     }
 
     // =========================================================================
@@ -1248,6 +1326,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         cancelSignIn()
         viewModelScope.launch {
             repo.oauth.signOut()
+            repo.drive.clearSessionCaches()
+            lastKnownSheetModifiedTime = null
+            _novaSyncError.value = null
+            _remoteTasksAvailable.value = false
             repo.prefs.setSignedOutExplicitly(true)
             repo.prefs.saveSignedInEmail("")
             _driveRuntime.update {
@@ -1300,6 +1382,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             _driveRuntime.update { it.copy(isSyncing = true, syncLabel = "Creating sheet…") }
+            val prevSheetId = currentPrefs.connectedSheetId
             runCatching {
                 repo.drive.createNewTrackerSheet(
                     title = title,
@@ -1307,6 +1390,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     clientSecret = currentPrefs.oauthClientSecret
                 )
             }.onSuccess { res ->
+                if (prevSheetId.isNotBlank() && prevSheetId != res.sheetId) {
+                    repo.drive.clearSheetCaches(prevSheetId)
+                    novaBaseSheetId = ""
+                    novaBaseTabs = null
+                    novaBaseUpdatedAt = null
+                }
+                lastKnownSheetModifiedTime = null
+                _remoteTasksAvailable.value = false
                 repo.prefs.saveConnectedSheet(res.sheetId, res.title, res.taskTabTitle)
                 repo.prefs.saveLastSheetValuesJson("[]")
                 _driveRuntime.update {
@@ -1326,7 +1417,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (uiState.value.allTasks.isNotEmpty()) {
                     saveToDrive(manual = false, forceOverwrite = true)
                 }
-                syncNovaWithSheet(NovaSyncReason.CONNECT)
+                requestNovaSync(
+                    reason = NovaSyncReason.CONNECT,
+                    sheetIdOverride = res.sheetId,
+                    preloadedTabs = res.allTabs
+                )
             }.onFailure { err ->
                 if (err is CancellationException) throw err
                 _driveRuntime.update { it.copy(isSyncing = false, syncLabel = "") }
@@ -1350,6 +1445,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             _driveRuntime.update { it.copy(isSyncing = true, syncLabel = "Connecting…") }
+            val prevSheetId = currentPrefs.connectedSheetId
             runCatching {
                 val res = repo.drive.connectSheet(sheetId, currentPrefs.oauthClientId, currentPrefs.oauthClientSecret)
                 val lists = repo.drive.loadChoiceLists(res.sheetId, res.allTabs, currentPrefs.oauthClientId, currentPrefs.oauthClientSecret)
@@ -1358,6 +1454,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }.onSuccess { (res, loadedLists, tasksPair) ->
                 val (tasks, rawJson) = tasksPair
                 val mergedLists = mergeAutoDiscoveredLists(loadedLists ?: ChoiceLists(), tasks)
+                if (prevSheetId.isNotBlank() && prevSheetId != res.sheetId) {
+                    repo.drive.clearSheetCaches(prevSheetId)
+                    novaBaseSheetId = ""
+                    novaBaseTabs = null
+                    novaBaseUpdatedAt = null
+                    novaLocalDirty = false
+                }
+                lastKnownSheetModifiedTime = runCatching {
+                    repo.drive.fetchSpreadsheetModifiedTime(res.sheetId, currentPrefs.oauthClientId, currentPrefs.oauthClientSecret)
+                }.getOrNull()
+                _remoteTasksAvailable.value = false
                 repo.prefs.saveConnectedSheet(res.sheetId, res.title, res.taskTabTitle)
                 repo.prefs.saveChoiceLists(mergedLists)
                 repo.prefs.saveLastSheetValuesJson(rawJson)
@@ -1376,7 +1483,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _showDrivePicker.value = false
                 _showSetupSheet.value = false
                 if (!silent) emitToast("Connected: ${res.title}", ToastKind.SUCCESS)
-                syncNovaWithSheet(NovaSyncReason.CONNECT)
+                requestNovaSync(
+                    reason = NovaSyncReason.CONNECT,
+                    sheetIdOverride = res.sheetId,
+                    preloadedTabs = res.allTabs
+                )
             }.onFailure { err ->
                 if (err is CancellationException) throw err
                 _driveRuntime.update { it.copy(isSyncing = false, syncLabel = "") }
@@ -1474,6 +1585,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     is SaveTasksOutcome.Success -> {
                         repo.prefs.saveLastSheetValuesJson(outcome.newLastSheetValuesJson)
+                        _remoteTasksAvailable.value = false
+                        lastKnownSheetModifiedTime = runCatching {
+                            repo.drive.fetchSpreadsheetModifiedTime(sheetId, currentPrefs.oauthClientId, currentPrefs.oauthClientSecret)
+                        }.getOrNull() ?: lastKnownSheetModifiedTime
                         if (outcome.snapshotCreated) {
                             needsSnapshot = false
                             lastSnapshotMs = System.currentTimeMillis()
@@ -1486,6 +1601,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 syncLabel = (if (manual) "Saved " else "Auto-saved ") + timeStr,
                                 lastSyncedLabel = timeStr
                             )
+                        }
+                        if (manual && novaLocalDirty) {
+                            requestNovaSync(NovaSyncReason.EDIT)
                         }
                         if (!outcome.warning.isNullOrBlank()) {
                             emitToast(outcome.warning, ToastKind.ERROR)
@@ -1784,20 +1902,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         persistNovaSoon()
     }
 
-    fun updateNovaContent(newContent: String, recordUndo: Boolean = true) {
+    fun updateNovaContent(newContent: String, recordUndo: Boolean = true, forceSyncEditor: Boolean = false) {
         val idx = _activeNovaIndex.value
         val cur = _novaTabs.value.getOrNull(idx) ?: return
         if (cur.content == newContent) return
         if (recordUndo) {
+            val nowMs = System.currentTimeMillis()
+            val deltaLen = kotlin.math.abs(newContent.length - cur.content.length)
+            val hitNewline = newContent.length > cur.content.length && newContent.endsWith("\n") && !cur.content.endsWith("\n")
+            val shouldSnap = (nowMs - lastNovaUndoRecordMs > 800L) || deltaLen > 12 || hitNewline
             val uStack = novaUndoStacks.getOrPut(cur.id) { ArrayDeque() }
-            if (uStack.lastOrNull() != cur.content) {
+            if (shouldSnap && uStack.lastOrNull() != cur.content) {
                 uStack.addLast(cur.content)
                 if (uStack.size > 60) uStack.removeFirst()
+                lastNovaUndoRecordMs = nowMs
+            } else if (uStack.isEmpty()) {
+                uStack.addLast(cur.content)
+                lastNovaUndoRecordMs = nowMs
             }
             novaRedoStacks[cur.id]?.clear()
         }
         _novaTabs.update { list ->
             list.mapIndexed { i, t -> if (i == idx) t.copy(content = newContent) else t }
+        }
+        if (forceSyncEditor) {
+            _novaRemoteVersion.update { it + 1L }
         }
         refreshNovaUndoRedoState()
         if (_novaFind.value.isOpen) recomputeNovaMatches()
@@ -1810,7 +1939,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (uStack.isEmpty()) return
         novaRedoStacks.getOrPut(cur.id) { ArrayDeque() }.addLast(cur.content)
         val prev = uStack.removeLast()
-        updateNovaContent(prev, recordUndo = false)
+        lastNovaUndoRecordMs = 0L
+        updateNovaContent(prev, recordUndo = false, forceSyncEditor = true)
     }
 
     fun redoNova() {
@@ -1819,7 +1949,50 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (rStack.isEmpty()) return
         novaUndoStacks.getOrPut(cur.id) { ArrayDeque() }.addLast(cur.content)
         val next = rStack.removeLast()
-        updateNovaContent(next, recordUndo = false)
+        lastNovaUndoRecordMs = 0L
+        updateNovaContent(next, recordUndo = false, forceSyncEditor = true)
+    }
+
+    fun resolveNovaConflicts(choice: String) {
+        val cur = uiState.value.activeNovaTab ?: return
+        if (!NovaSyncMerger.hasConflictMarkers(cur.content)) return
+        val resolved = NovaSyncMerger.resolveConflictMarkers(cur.content, choice)
+        updateNovaContent(resolved, recordUndo = true, forceSyncEditor = true)
+        val label = when (choice) {
+            "mobile" -> "Kept Mobile edits"
+            "web" -> "Kept Web edits"
+            else -> "Kept Both edits"
+        }
+        emitToast(label, ToastKind.SUCCESS)
+    }
+
+    fun openOrCreateNoteForTask(task: TaskItem) {
+        val rawTitle = task.project.ifBlank { task.description.lineSequence().firstOrNull().orEmpty() }
+            .replace(Regex("[\\\\/:*?\"<>|]"), "-")
+            .trim()
+            .take(48)
+            .ifBlank { "Task Note" }
+        val targetName = if (rawTitle.endsWith(".md", ignoreCase = true)) rawTitle else "$rawTitle.md"
+        val existingIdx = _novaTabs.value.indexOfFirst {
+            it.name.trim().equals(targetName, ignoreCase = true) ||
+                it.name.trim().equals(rawTitle, ignoreCase = true)
+        }
+        if (existingIdx >= 0) {
+            _activeNovaIndex.value = existingIdx
+            refreshNovaUndoRedoState()
+        } else {
+            val header = buildString {
+                append("# ").append(rawTitle).append("\n\n")
+                if (task.customer.isNotBlank()) append("- **Customer:** ").append(task.customer).append("\n")
+                if (task.ic.isNotBlank()) append("- **IC / Device:** ").append(task.ic).append("\n")
+                if (task.date.isNotBlank()) append("- **Date:** ").append(task.date).append("\n")
+                if (task.followUp.isNotBlank()) append("- **Follow-up:** ").append(task.followUp).append("\n")
+                if (task.description.isNotBlank()) append("\n## Notes\n\n").append(task.description).append("\n")
+            }
+            newNovaTab(name = targetName, content = header, lang = NovaLanguage.MARKDOWN)
+        }
+        _novaRemoteVersion.update { it + 1L }
+        _activeSection.value = MainSection.NOVAPAD
     }
 
     fun setNovaLanguage(lang: NovaLanguage) {
@@ -1857,12 +2030,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun resetNovaWorkspace() {
         viewModelScope.launch {
+            novaSyncDebounceJob?.cancel()
+            novaSyncDebounceJob = null
             val fresh = repo.resetNovaWorkspace()
+            repo.prefs.clearNovaSyncMeta()
+            novaBaseSheetId = ""
+            novaBaseTabs = null
+            novaBaseUpdatedAt = null
+            novaLocalDirty = false
+            _novaSyncError.value = null
             novaUndoStacks.clear()
             novaRedoStacks.clear()
             untitledSeq = 1
             _novaTabs.value = fresh
             _activeNovaIndex.value = 0
+            _novaRemoteVersion.update { it + 1L }
             refreshNovaUndoRedoState()
             emitToast("NovaPad reset to defaults", ToastKind.INFO)
         }
@@ -1881,6 +2063,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             newNovaTab(name = fileName, content = content, lang = lang)
         }
+        _novaRemoteVersion.update { it + 1L }
         persistNovaSoon()
         emitToast("Opened \"$fileName\"", ToastKind.SUCCESS)
     }
@@ -1902,22 +2085,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         persistNovaSoon()
     }
 
+    private fun escapeHtml(raw: String): String = raw
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+        .replace("'", "&#39;")
+
     fun buildNovaHtmlExport(): String {
         val tab = uiState.value.activeNovaTab ?: return ""
-        val escaped = tab.content
-            .replace("&", "&amp;")
-            .replace("<", "&lt;")
-            .replace(">", "&gt;")
+        val safeTitle = escapeHtml(tab.name)
+        val escapedBody = escapeHtml(tab.content)
+        val bodyHtml = if (tab.language == NovaLanguage.MARKDOWN) {
+            tab.content.split("\n").joinToString("\n") { line ->
+                val trimmed = line.trimStart()
+                when {
+                    trimmed.startsWith("### ") -> "<h3>${escapeHtml(trimmed.drop(4))}</h3>"
+                    trimmed.startsWith("## ") -> "<h2>${escapeHtml(trimmed.drop(3))}</h2>"
+                    trimmed.startsWith("# ") -> "<h1>${escapeHtml(trimmed.drop(2))}</h1>"
+                    trimmed.startsWith("- ") || trimmed.startsWith("* ") -> "<p>&bull; ${escapeHtml(trimmed.drop(2))}</p>"
+                    trimmed.startsWith("> ") -> "<blockquote>${escapeHtml(trimmed.drop(2))}</blockquote>"
+                    trimmed.isEmpty() -> "<br>"
+                    else -> "<p>${escapeHtml(line)}</p>"
+                }
+            }
+        } else {
+            "<pre>$escapedBody</pre>"
+        }
         return """
             <!DOCTYPE html>
             <html lang="en">
             <head>
               <meta charset="UTF-8">
               <meta name="viewport" content="width=device-width,initial-scale=1">
-              <title>${tab.name}</title>
-              <style>body{font-family:-apple-system,Segoe UI,Roboto,sans-serif;line-height:1.65;color:#2C2C2B;max-width:760px;margin:40px auto;padding:0 20px}pre{background:#F9F8F7;border:1px solid #E6E5E3;border-radius:8px;padding:14px;overflow-x:auto;white-space:pre-wrap}</style>
+              <title>$safeTitle</title>
+              <style>body{font-family:-apple-system,Segoe UI,Roboto,sans-serif;line-height:1.65;color:#2C2C2B;max-width:760px;margin:40px auto;padding:0 20px}pre{background:#F9F8F7;border:1px solid #E6E5E3;border-radius:8px;padding:14px;overflow-x:auto;white-space:pre-wrap}blockquote{border-left:3px solid #D0D7DE;margin:8px 0;padding-left:12px;color:#57606A}</style>
             </head>
-            <body><h2>${tab.name}</h2><pre>$escaped</pre></body>
+            <body><h2>$safeTitle</h2>$bodyHtml</body>
             </html>
         """.trimIndent()
     }
@@ -1976,7 +2180,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val match = f.matches.getOrNull(f.activeIndex) ?: return
         val text = uiState.value.activeNovaTab?.content ?: return
         val updated = text.substring(0, match.start) + f.replacement + text.substring(match.end)
-        updateNovaContent(updated)
+        updateNovaContent(updated, forceSyncEditor = true)
     }
 
     fun replaceAllMatches() {
@@ -1986,7 +2190,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val count = f.matches.size
         if (count == 0) return
         val updated = re.replace(text) { f.replacement }
-        updateNovaContent(updated)
+        updateNovaContent(updated, forceSyncEditor = true)
         emitToast("Replaced $count occurrence(s)", ToastKind.SUCCESS)
     }
 
@@ -1996,12 +2200,62 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         novaPollingJob?.cancel()
         novaPollingJob = viewModelScope.launch {
             while (isActive) {
-                val intervalMs = if (_activeSection.value == MainSection.NOVAPAD) 4_000L else 25_000L
+                val intervalMs = if (_activeSection.value == MainSection.NOVAPAD) 9_000L else 30_000L
                 delay(intervalMs)
                 if (!isAppForeground || novaSyncInFlight) continue
-                val sheetId = currentPrefs.connectedSheetId
-                if (sheetId.isBlank() || repo.oauth.accessToken == null || currentPrefs.signedOutExplicitly) continue
-                syncNovaWithSheet(NovaSyncReason.POLL)
+                val prefs = currentPrefs
+                val sheetId = prefs.connectedSheetId
+                if (sheetId.isBlank() || repo.oauth.accessToken == null || prefs.signedOutExplicitly) continue
+                checkRemoteUpdatesAndSync(NovaSyncReason.POLL)
+            }
+        }
+    }
+
+    /**
+     * Quota-friendly change check: inspects Drive `modifiedTime` first and only reads
+     * `Notes!A2:E` / `Task Log!A2:K` when the spreadsheet actually changed or local edits are dirty.
+     */
+    private suspend fun checkRemoteUpdatesAndSync(reason: NovaSyncReason) {
+        val prefs = currentPrefs
+        val sheetId = prefs.connectedSheetId
+        if (sheetId.isBlank() || repo.oauth.accessToken == null || prefs.signedOutExplicitly) return
+
+        val remoteMod = runCatching {
+            repo.drive.fetchSpreadsheetModifiedTime(sheetId, prefs.oauthClientId, prefs.oauthClientSecret)
+        }.onFailure { err ->
+            if (err is CancellationException) throw err
+            if ((err as? GoogleApiException)?.httpCode == 401) {
+                _driveRuntime.update { it.copy(isSignedIn = false, sessionExpired = true) }
+            }
+        }.getOrNull()
+
+        val modChanged = remoteMod != null && remoteMod != lastKnownSheetModifiedTime
+        if (remoteMod != null) {
+            lastKnownSheetModifiedTime = remoteMod
+        }
+
+        if (modChanged || novaLocalDirty || remoteMod == null) {
+            requestNovaSync(reason)
+        }
+
+        if (modChanged) {
+            checkRemoteTaskUpdates(sheetId, prefs)
+        }
+    }
+
+    private suspend fun checkRemoteTaskUpdates(sheetId: String, prefs: StoredAppPreferences) {
+        if (_driveRuntime.value.isSyncing) return
+        if (_driveRuntime.value.isDirty) {
+            _remoteTasksAvailable.value = true
+            return
+        }
+        runCatching {
+            repo.drive.loadTaskRows(sheetId, prefs.connectedTaskTabTitle, prefs.oauthClientId, prefs.oauthClientSecret)
+        }.onSuccess { (remoteTasks, rawJson) ->
+            if (rawJson != prefs.lastSyncedSheetValuesJson && !_driveRuntime.value.isDirty) {
+                repo.prefs.saveLastSheetValuesJson(rawJson)
+                repo.saveTasksLocally(remoteTasks)
+                _remoteTasksAvailable.value = false
             }
         }
     }
@@ -2017,7 +2271,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val tabs = _novaTabs.value
             repo.saveNovaTabsLocally(tabs)
-            syncNovaWithSheet(NovaSyncReason.MANUAL)
+            requestNovaSync(NovaSyncReason.MANUAL)
         }
     }
 
@@ -2054,10 +2308,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         val sheetId = currentPrefs.connectedSheetId
         if (repo.oauth.accessToken != null && sheetId.isNotBlank()) {
+            // Decouple debounce timer from network execution so typing never cancels an in-flight HTTP push (Bug A-02 fix)
             novaSyncDebounceJob?.cancel()
             novaSyncDebounceJob = viewModelScope.launch {
                 delay(650L)
-                syncNovaWithSheet(NovaSyncReason.EDIT)
+                requestNovaSync(NovaSyncReason.EDIT)
             }
         }
     }
@@ -2072,132 +2327,174 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private suspend fun syncNovaWithSheet(reason: NovaSyncReason) {
-        val sheetId = currentPrefs.connectedSheetId
+    private fun requestNovaSync(
+        reason: NovaSyncReason,
+        sheetIdOverride: String? = null,
+        preloadedTabs: List<SheetTabMeta>? = null
+    ) {
+        if (novaSyncInFlight) {
+            queuePendingNovaSync(reason)
+            return
+        }
+        viewModelScope.launch {
+            syncNovaWithSheet(
+                reason = reason,
+                sheetIdOverride = sheetIdOverride,
+                preloadedTabs = preloadedTabs
+            )
+        }
+    }
+
+    private suspend fun syncNovaWithSheet(
+        reason: NovaSyncReason,
+        sheetIdOverride: String? = null,
+        preloadedTabs: List<SheetTabMeta>? = null
+    ) {
+        val sheetId = sheetIdOverride?.takeIf { it.isNotBlank() } ?: currentPrefs.connectedSheetId
         if (sheetId.isBlank() || repo.oauth.accessToken == null) return
         if (novaSyncInFlight) {
             queuePendingNovaSync(reason)
             return
         }
 
-        novaSyncInFlight = true
-        val seqAtStart = novaEditSeq
-        val showBusyIndicator = reason == NovaSyncReason.EDIT || reason == NovaSyncReason.MANUAL
-        if (showBusyIndicator) {
-            _novaSaving.value = true
-            _novaSaveLabel.value = if (reason == NovaSyncReason.MANUAL) "Syncing with Sheet…" else "Saving to Sheet…"
-        }
+        novaSyncMutex.withLock {
+            novaSyncInFlight = true
+            val seqAtStart = novaEditSeq
+            val showBusyIndicator = reason == NovaSyncReason.EDIT || reason == NovaSyncReason.MANUAL
+            if (showBusyIndicator) {
+                _novaSaving.value = true
+                _novaSaveLabel.value = if (reason == NovaSyncReason.MANUAL) "Syncing with Sheet…" else "Saving to Sheet…"
+            }
 
-        try {
-            val localTabs = _novaTabs.value
-            val activeTabIdBefore = localTabs.getOrNull(_activeNovaIndex.value)?.id
-            val activeTabNameBefore = localTabs.getOrNull(_activeNovaIndex.value)?.name?.trim()?.lowercase()
-            val baseForSheet = if (novaBaseSheetId == sheetId) novaBaseTabs else null
+            try {
+                val localTabs = _novaTabs.value
+                val activeTabIdBefore = localTabs.getOrNull(_activeNovaIndex.value)?.id
+                val activeTabNameBefore = localTabs.getOrNull(_activeNovaIndex.value)?.name?.trim()?.lowercase()
+                val baseForSheet = if (novaBaseSheetId == sheetId) novaBaseTabs else null
 
-            val syncResult = repo.drive.syncNotesWithThreeWayMerge(
-                sheetId = sheetId,
-                localTabs = localTabs,
-                baseTabs = baseForSheet,
-                localDirty = novaLocalDirty,
-                clientId = currentPrefs.oauthClientId,
-                clientSecret = currentPrefs.oauthClientSecret
-            )
+                val syncResult = repo.drive.syncNotesWithThreeWayMerge(
+                    sheetId = sheetId,
+                    localTabs = localTabs,
+                    baseTabs = baseForSheet,
+                    localDirty = novaLocalDirty,
+                    clientId = currentPrefs.oauthClientId,
+                    clientSecret = currentPrefs.oauthClientSecret,
+                    knownTabs = preloadedTabs
+                )
 
-            novaBaseSheetId = sheetId
-            novaBaseTabs = syncResult.mergedTabs
-            novaBaseUpdatedAt = syncResult.updatedAt
+                novaConsecutiveFailures = 0
+                _novaSyncError.value = null
+                novaBaseSheetId = sheetId
+                novaBaseTabs = syncResult.mergedTabs
+                novaBaseUpdatedAt = syncResult.updatedAt
 
-            // If the user kept typing while the request was in flight, never clobber their typing;
-            // save the merged snapshot as the new base and schedule an immediate follow-up sync.
-            if (novaEditSeq != seqAtStart) {
-                novaLocalDirty = true
+                if (syncResult.pushed) {
+                    lastKnownSheetModifiedTime = runCatching {
+                        repo.drive.fetchSpreadsheetModifiedTime(sheetId, currentPrefs.oauthClientId, currentPrefs.oauthClientSecret)
+                    }.getOrNull() ?: lastKnownSheetModifiedTime
+                }
+
+                // If the user kept typing while the request was in flight, never clobber their typing;
+                // save the merged snapshot as the new base and schedule an immediate follow-up sync.
+                if (novaEditSeq != seqAtStart) {
+                    novaLocalDirty = true
+                    repo.prefs.saveNovaSyncMeta(
+                        NovaSyncMeta(
+                            sheetId = sheetId,
+                            baseTabs = syncResult.mergedTabs,
+                            baseUpdatedAt = syncResult.updatedAt,
+                            localDirty = true,
+                            localUpdatedAtMs = System.currentTimeMillis()
+                        )
+                    )
+                    queuePendingNovaSync(NovaSyncReason.EDIT)
+                    return@withLock
+                }
+
+                novaLocalDirty = false
+                val finalTabs = syncResult.mergedTabs
+                if (syncResult.changedLocally || syncResult.pushed) {
+                    _novaTabs.value = finalTabs
+                    val nextActive = finalTabs.indexOfFirst { it.id == activeTabIdBefore }
+                        .takeIf { it >= 0 }
+                        ?: finalTabs.indexOfFirst { it.name.trim().lowercase() == activeTabNameBefore }
+                            .takeIf { it >= 0 }
+                        ?: _activeNovaIndex.value.coerceIn(0, (finalTabs.size - 1).coerceAtLeast(0))
+                    _activeNovaIndex.value = nextActive
+                    if (syncResult.changedLocally) {
+                        _novaRemoteVersion.update { it + 1L }
+                    }
+                    refreshNovaUndoRedoState()
+                    if (_novaFind.value.isOpen) recomputeNovaMatches()
+                    repo.saveNovaTabsLocally(finalTabs)
+                }
+
                 repo.prefs.saveNovaSyncMeta(
                     NovaSyncMeta(
                         sheetId = sheetId,
-                        baseTabs = syncResult.mergedTabs,
+                        baseTabs = finalTabs,
                         baseUpdatedAt = syncResult.updatedAt,
-                        localDirty = true,
+                        localDirty = false,
                         localUpdatedAtMs = System.currentTimeMillis()
                     )
                 )
-                queuePendingNovaSync(NovaSyncReason.EDIT)
-                return
-            }
 
-            novaLocalDirty = false
-            val finalTabs = syncResult.mergedTabs
-            if (syncResult.changedLocally || syncResult.pushed) {
-                _novaTabs.value = finalTabs
-                val nextActive = finalTabs.indexOfFirst { it.id == activeTabIdBefore }
-                    .takeIf { it >= 0 }
-                    ?: finalTabs.indexOfFirst { it.name.trim().lowercase() == activeTabNameBefore }
-                        .takeIf { it >= 0 }
-                    ?: _activeNovaIndex.value.coerceIn(0, (finalTabs.size - 1).coerceAtLeast(0))
-                _activeNovaIndex.value = nextActive
-                refreshNovaUndoRedoState()
-                if (_novaFind.value.isOpen) recomputeNovaMatches()
-                repo.saveNovaTabsLocally(finalTabs)
-            }
-
-            repo.prefs.saveNovaSyncMeta(
-                NovaSyncMeta(
-                    sheetId = sheetId,
-                    baseTabs = finalTabs,
-                    baseUpdatedAt = syncResult.updatedAt,
-                    localDirty = false,
-                    localUpdatedAtMs = System.currentTimeMillis()
-                )
-            )
-
-            _novaSaving.value = false
-            when {
-                syncResult.conflictCount > 0 -> {
-                    _novaSaveLabel.value = "Merged (check conflict)"
-                    emitToast("Merged simultaneous mobile & web edits — review conflict markers in NovaPad", ToastKind.INFO)
-                }
-                syncResult.changedLocally -> {
-                    _novaSaveLabel.value = if (syncResult.pushed) "Merged & synced" else "Updated from Sheet"
-                    if (reason == NovaSyncReason.POLL || reason == NovaSyncReason.FOCUS ||
-                        reason == NovaSyncReason.TAB_OPEN || reason == NovaSyncReason.MANUAL
-                    ) {
-                        emitToast("NovaPad updated from Google Sheet", ToastKind.SUCCESS)
+                _novaSaving.value = false
+                when {
+                    syncResult.conflictCount > 0 -> {
+                        _novaSaveLabel.value = "Merged (check conflict)"
+                        emitToast("Merged simultaneous mobile & web edits — review conflict banner in NovaPad", ToastKind.INFO)
+                    }
+                    syncResult.changedLocally -> {
+                        _novaSaveLabel.value = if (syncResult.pushed) "Merged & synced" else "Updated from Sheet"
+                        if (reason == NovaSyncReason.POLL || reason == NovaSyncReason.FOCUS ||
+                            reason == NovaSyncReason.TAB_OPEN || reason == NovaSyncReason.MANUAL
+                        ) {
+                            emitToast("NovaPad updated from Google Sheet", ToastKind.SUCCESS)
+                        }
+                    }
+                    syncResult.pushed -> {
+                        _novaSaveLabel.value = "Synced to Sheet"
+                        if (reason == NovaSyncReason.MANUAL) {
+                            emitToast("NovaPad synced with Google Sheet", ToastKind.SUCCESS)
+                        }
+                    }
+                    reason == NovaSyncReason.MANUAL -> {
+                        _novaSaveLabel.value = "Synced with Sheet"
+                        emitToast("NovaPad is already up to date with Google Sheet", ToastKind.SUCCESS)
+                    }
+                    reason == NovaSyncReason.CONNECT -> {
+                        _novaSaveLabel.value = "Synced with Sheet"
                     }
                 }
-                syncResult.pushed -> {
-                    _novaSaveLabel.value = if (syncResult.truncated) "Synced (tab >45k trimmed)" else "Synced to Sheet"
-                    if (syncResult.truncated) {
-                        emitToast("Note > 45,000 chars: Notes tab copy truncated, Drive file copy is complete", ToastKind.INFO)
-                    } else if (reason == NovaSyncReason.MANUAL) {
-                        emitToast("NovaPad synced with Google Sheet", ToastKind.SUCCESS)
-                    }
+            } catch (err: CancellationException) {
+                throw err
+            } catch (err: Throwable) {
+                _novaSaving.value = false
+                novaConsecutiveFailures += 1
+                val apiErr = err as? GoogleApiException
+                val errMsg = err.message ?: "Network error"
+                _novaSyncError.value = errMsg
+                if (apiErr?.httpCode == 401) {
+                    _driveRuntime.update { it.copy(isSignedIn = false, sessionExpired = true) }
+                    _novaSaveLabel.value = "Session expired — sign in"
+                } else if (apiErr?.httpCode == 429) {
+                    _novaSaveLabel.value = "Rate limited — retrying"
+                } else {
+                    _novaSaveLabel.value = "Sync failed — tap Sync"
                 }
-                reason == NovaSyncReason.MANUAL -> {
-                    _novaSaveLabel.value = "Synced with Sheet"
-                    emitToast("NovaPad is already up to date with Google Sheet", ToastKind.SUCCESS)
+                if (showBusyIndicator || reason == NovaSyncReason.CONNECT || novaConsecutiveFailures >= 2) {
+                    emitToast("Notes sync failed: $errMsg", ToastKind.ERROR)
                 }
-                reason == NovaSyncReason.CONNECT -> {
-                    _novaSaveLabel.value = "Synced with Sheet"
-                }
+            } finally {
+                novaSyncInFlight = false
             }
-        } catch (err: CancellationException) {
-            throw err
-        } catch (err: Throwable) {
-            _novaSaving.value = false
-            val apiErr = err as? GoogleApiException
-            if (apiErr?.httpCode == 401) {
-                _driveRuntime.update { it.copy(isSignedIn = false, sessionExpired = true) }
-            }
-            if (showBusyIndicator || reason == NovaSyncReason.CONNECT) {
-                _novaSaveLabel.value = "Sheet sync paused"
-                emitToast("Notes sync failed: ${err.message ?: "Network error"}", ToastKind.ERROR)
-            }
-        } finally {
-            novaSyncInFlight = false
-            val nextReason = novaPendingSyncReason
-            novaPendingSyncReason = null
-            if (nextReason != null && repo.oauth.accessToken != null && currentPrefs.connectedSheetId.isNotBlank()) {
-                syncNovaWithSheet(nextReason)
-            }
+        }
+
+        val nextReason = novaPendingSyncReason
+        novaPendingSyncReason = null
+        if (nextReason != null && repo.oauth.accessToken != null && currentPrefs.connectedSheetId.isNotBlank()) {
+            requestNovaSync(nextReason)
         }
     }
 
@@ -2238,6 +2535,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val saveLabel: String,
         val saving: Boolean,
         val find: NovaFindState,
-        val undoRedo: Pair<Boolean, Boolean>
+        val undoRedo: Pair<Boolean, Boolean>,
+        val remoteVersion: Long,
+        val syncError: String?,
+        val remoteTasksAvailable: Boolean
     )
 }

@@ -1,8 +1,10 @@
 package com.example.util
 
+import com.example.model.NovaDefaults
 import com.example.model.NovaLanguage
 import com.example.model.NovaTab
 import kotlinx.serialization.Serializable
+import java.time.Instant
 import java.util.UUID
 
 @Serializable
@@ -37,6 +39,12 @@ data class NovaTabsMergeResult(
  */
 object NovaSyncMerger {
     private const val MAX_LCS_CELLS = 450_000
+    const val NOTE_CELL_LIMIT = 45_000
+    private val CHUNK_SUFFIX_RE = Regex("^(.*?)__part(\\d+)of(\\d+)$")
+    private val CONFLICT_BLOCK_RE = Regex(
+        "(?m)^<<<<<<<[^\n]*\n([\s\S]*?)^=======\n([\s\S]*?)^>>>>>>>[^\n]*(?:\n|$)"
+    )
+    private val WEB_WELCOME_PREFIX = "# Welcome to NovaPad"
 
     private data class DiffHunk(
         val baseStart: Int,
@@ -96,15 +104,160 @@ object NovaSyncMerger {
         if (tabs.size == 1) {
             val only = tabs[0]
             val key = normalizeTabKey(only.name)
-            val trimmed = only.content.trim()
-            if (trimmed.isEmpty() ||
-                (key == "welcome" && trimmed.contains("NovaPad")) ||
-                (key == "welcome" && trimmed.length < 4000)
-            ) {
-                return true
+            val trimmed = normalizeText(only.content).trim()
+            if (trimmed.isEmpty()) return true
+            if (key == "welcome") {
+                val androidDefault = normalizeText(NovaDefaults.WELCOME_CONTENT).trim()
+                if (trimmed == androidDefault) return true
+                // Also recognize unmodified Web default Welcome seed
+                if (trimmed.startsWith(WEB_WELCOME_PREFIX) &&
+                    trimmed.contains("Made with") &&
+                    trimmed.contains("quick notes, code snippets, and everything in between.")
+                ) {
+                    return true
+                }
             }
         }
         return false
+    }
+
+    /**
+     * Encodes NovaPad tabs into Google Sheets rows (`A:E`: Tab name, Language, Content, Updated, Tab ID).
+     * Notes exceeding 45,000 characters are natively chunked across continuation rows (`<name>__part1ofN`)
+     * matching the Web app's exact chunking protocol so zero text is ever truncated.
+     */
+    fun encodeNovaTabsToSheetRows(
+        tabs: List<NovaTab>,
+        nowIso: String = Instant.now().toString(),
+        cellLimit: Int = NOTE_CELL_LIMIT
+    ): Pair<List<List<String>>, Boolean> {
+        var chunked = false
+        val rows = mutableListOf(listOf("Tab name", "Language", "Content", "Updated", "Tab ID"))
+        for (t in tabs) {
+            val name = t.name.trim().ifEmpty { "Untitled" }
+            val lang = t.langId.trim().ifEmpty { NovaLanguage.TEXT.id }
+            val content = normalizeText(t.content)
+            val updated = t.updatedAt.ifBlank { nowIso }
+            val tabId = t.id.ifBlank { UUID.randomUUID().toString() }
+            if (content.length <= cellLimit) {
+                rows.add(listOf(name, lang, content, updated, tabId))
+                continue
+            }
+            chunked = true
+            val parts = mutableListOf<String>()
+            var i = 0
+            while (i < content.length) {
+                val end = (i + cellLimit).coerceAtMost(content.length)
+                parts.add(content.substring(i, end))
+                i = end
+            }
+            val total = parts.size
+            parts.forEachIndexed { idx, chunk ->
+                rows.add(listOf("${name}__part${idx + 1}of$total", lang, chunk, updated, tabId))
+            }
+        }
+        return rows to chunked
+    }
+
+    /**
+     * Reassembles chunked continuation rows (`__partXofN`) back into full `NovaTab` entries
+     * while remaining 100% compatible with legacy 4-column (`A:D`) rows.
+     */
+    fun decodeNovaSheetRows(rawRows: List<List<String>>): Pair<List<NovaTab>, String?> {
+        var maxUpdatedAt: String? = null
+        class ChunkGroup(
+            val name: String,
+            val lang: String,
+            var updatedAt: String,
+            val id: String,
+            val parts: MutableMap<Int, String> = LinkedHashMap()
+        )
+        val entries = mutableListOf<Any>()
+        val groups = LinkedHashMap<String, ChunkGroup>()
+
+        for (row in rawRows) {
+            val rawName = row.getOrElse(0) { "" }
+            if (rawName.isBlank()) continue
+            val lang = NovaLanguage.fromId(row.getOrElse(1) { NovaLanguage.TEXT.id }).id
+            val content = normalizeText(row.getOrElse(2) { "" })
+            val updatedAt = row.getOrElse(3) { "" }.trim()
+            val tabId = row.getOrElse(4) { "" }.trim()
+            if (updatedAt.isNotEmpty() && (maxUpdatedAt == null || updatedAt > maxUpdatedAt!!)) {
+                maxUpdatedAt = updatedAt
+            }
+            val match = CHUNK_SUFFIX_RE.matchEntire(rawName)
+            if (match != null) {
+                val baseName = match.groupValues[1].trim().ifEmpty { "Untitled" }
+                val partIdx = match.groupValues[2].toIntOrNull() ?: 0
+                val total = match.groupValues[3].toIntOrNull() ?: 0
+                if (partIdx in 1..total && total >= 2) {
+                    val key = if (tabId.isNotEmpty()) "id:$tabId" else "name:${normalizeTabKey(baseName)}"
+                    val group = groups[key] ?: ChunkGroup(
+                        name = baseName,
+                        lang = lang,
+                        updatedAt = updatedAt,
+                        id = tabId.ifBlank { UUID.randomUUID().toString() }
+                    ).also {
+                        groups[key] = it
+                        entries.add(key)
+                    }
+                    if (updatedAt.isNotEmpty() && (group.updatedAt.isEmpty() || updatedAt > group.updatedAt)) {
+                        group.updatedAt = updatedAt
+                    }
+                    group.parts[partIdx] = content
+                    continue
+                }
+            }
+            entries.add(
+                NovaTab(
+                    id = tabId.ifBlank { UUID.randomUUID().toString() },
+                    name = rawName,
+                    langId = lang,
+                    content = content,
+                    savedContent = content,
+                    updatedAt = updatedAt
+                )
+            )
+        }
+
+        val tabs = entries.mapIndexed { idx, item ->
+            when (item) {
+                is NovaTab -> item.copy(position = idx)
+                is String -> {
+                    val g = groups[item]!!
+                    val full = g.parts.entries.sortedBy { it.key }.joinToString("") { it.value }
+                    NovaTab(
+                        id = g.id,
+                        name = g.name,
+                        langId = g.lang,
+                        content = full,
+                        savedContent = full,
+                        position = idx,
+                        updatedAt = g.updatedAt
+                    )
+                }
+                else -> throw IllegalStateException("Unexpected entry")
+            }
+        }
+        return tabs to maxUpdatedAt
+    }
+
+    fun hasConflictMarkers(text: String): Boolean = CONFLICT_BLOCK_RE.containsMatchIn(text)
+
+    /**
+     * Resolves all `<<<<<<< Mobile / ======= / >>>>>>> Web` conflict blocks in [text].
+     * [choice] must be "mobile", "web", or "both".
+     */
+    fun resolveConflictMarkers(text: String, choice: String): String {
+        return CONFLICT_BLOCK_RE.replace(text) { m ->
+            val mobilePart = m.groupValues[1]
+            val webPart = m.groupValues[2]
+            when (choice) {
+                "mobile" -> mobilePart
+                "web" -> webPart
+                else -> mobilePart + webPart
+            }
+        }
     }
 
     fun tabsContentEqual(a: NovaTab, b: NovaTab): Boolean =
@@ -554,8 +707,12 @@ object NovaSyncMerger {
             when {
                 b != null && l != null && r != null -> {
                     val localChanged = !tabsContentEqual(b, l)
-                    val remoteChanged = !tabsContentEqual(b, r)
+                    val remoteIsTruncatedPrefix = b.content.length > NOTE_CELL_LIMIT &&
+                        r.content.length == NOTE_CELL_LIMIT &&
+                        b.content.startsWith(r.content)
+                    val remoteChanged = !tabsContentEqual(b, r) && !remoteIsTruncatedPrefix
                     when {
+                        remoteIsTruncatedPrefix -> merged.add(l.copy(updatedAt = if (localChanged) "" else r.updatedAt))
                         !localChanged && !remoteChanged -> merged.add(l.copy(updatedAt = r.updatedAt))
                         !localChanged && remoteChanged -> {
                             merged.add(withStableId(r, l.id))

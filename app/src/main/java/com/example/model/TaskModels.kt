@@ -18,7 +18,8 @@ data class TaskItem(
     val deliverables: String = "",
     val priority: String = "Medium",
     val followUp: String = "",
-    val sortOrder: Int = 0
+    val sortOrder: Int = 0,
+    val updatedAt: String = ""
 )
 
 @Serializable
@@ -194,10 +195,43 @@ object TaskDateUtils {
 
     fun todayIso(): String = LocalDate.now().format(ISO_FMT)
 
+    private fun validYmd(year: Int, month: Int, day: Int): String {
+        if (year !in 1900..2100 || month !in 1..12 || day !in 1..31) return ""
+        return runCatching { LocalDate.of(year, month, day).format(ISO_FMT) }.getOrDefault("")
+    }
+
     fun normalizeIso(raw: String): String {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return ""
-        if (Regex("^\\d{4}-\\d{2}-\\d{2}$").matches(trimmed)) return trimmed
+        val isoMatch = Regex("^(\\d{4})-(\\d{2})-(\\d{2})(?:[T\\s].*)?$").matchEntire(trimmed)
+        if (isoMatch != null) {
+            return validYmd(
+                isoMatch.groupValues[1].toInt(),
+                isoMatch.groupValues[2].toInt(),
+                isoMatch.groupValues[3].toInt()
+            )
+        }
+        val ymdSlash = Regex("^(\\d{4})[/.](\\d{1,2})[/.](\\d{1,2})$").matchEntire(trimmed)
+        if (ymdSlash != null) {
+            return validYmd(
+                ymdSlash.groupValues[1].toInt(),
+                ymdSlash.groupValues[2].toInt(),
+                ymdSlash.groupValues[3].toInt()
+            )
+        }
+        val dmy = Regex("^(\\d{1,2})[/.-](\\d{1,2})[/.-](\\d{4})$").matchEntire(trimmed)
+        if (dmy != null) {
+            val first = dmy.groupValues[1].toInt()
+            val second = dmy.groupValues[2].toInt()
+            val year = dmy.groupValues[3].toInt()
+            val (day, month) = when {
+                first > 12 && second <= 12 -> first to second
+                second > 12 && first <= 12 -> second to first
+                first <= 12 && second <= 12 -> first to second
+                else -> return ""
+            }
+            return validYmd(year, month, day)
+        }
         return runCatching {
             LocalDate.parse(trimmed.take(10), ISO_FMT).format(ISO_FMT)
         }.getOrDefault("")
@@ -259,8 +293,24 @@ object TaskDateUtils {
 
     fun mergeTasks(remote: List<TaskItem>, local: List<TaskItem>): List<TaskItem> {
         val merged = LinkedHashMap<String, TaskItem>()
-        remote.forEach { t -> merged[taskDedupKey(t)] = t }
-        local.forEach { t -> merged[taskDedupKey(t)] = t }
+        val keyById = HashMap<String, String>()
+        remote.forEach { t ->
+            val key = if (t.id.isNotBlank()) "id:${t.id}" else "k:${taskDedupKey(t)}"
+            merged[key] = t
+            if (t.id.isNotBlank()) keyById[t.id] = key
+        }
+        local.forEach { t ->
+            val existingKey = keyById[t.id]
+                ?: merged.entries.firstOrNull { taskDedupKey(it.value) == taskDedupKey(t) }?.key
+            val key = existingKey ?: if (t.id.isNotBlank()) "id:${t.id}" else "k:${taskDedupKey(t)}"
+            val prev = merged[key]
+            merged[key] = if (prev != null && prev.updatedAt.isNotBlank() && t.updatedAt.isNotBlank() && prev.updatedAt > t.updatedAt) {
+                prev
+            } else {
+                t
+            }
+            if (t.id.isNotBlank()) keyById[t.id] = key
+        }
         return merged.values.mapIndexed { idx, item -> item.copy(sortOrder = idx) }
     }
 }

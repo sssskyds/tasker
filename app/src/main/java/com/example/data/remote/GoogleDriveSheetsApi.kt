@@ -3,6 +3,7 @@ package com.example.data.remote
 import com.example.model.ChoiceLists
 import com.example.model.NovaLanguage
 import com.example.model.NovaTab
+import com.example.model.TaskDateUtils
 import com.example.model.TaskItem
 import com.example.model.VersionSnapshot
 import com.example.util.NovaSyncMerger
@@ -119,6 +120,34 @@ class GoogleDriveSheetsApi(
     @Volatile
     private var cachedNotesFolderId: String? = null
 
+    fun clearSessionCaches() {
+        notesTabTitleCache.clear()
+        driveMirroredContentCache.clear()
+        driveFileIdCache.clear()
+        cachedNotesFolderId = null
+    }
+
+    fun clearSheetCaches(sheetId: String) {
+        if (sheetId.isNotBlank()) {
+            notesTabTitleCache.remove(sheetId)
+        }
+        driveMirroredContentCache.clear()
+        driveFileIdCache.clear()
+    }
+
+    suspend fun fetchSpreadsheetModifiedTime(
+        sheetId: String,
+        clientId: String,
+        clientSecret: String = ""
+    ): String? {
+        val resp = gFetch(
+            "$DRIVE_FILES/$sheetId?fields=modifiedTime",
+            clientIdForRefresh = clientId,
+            clientSecretForRefresh = clientSecret
+        )
+        return resp["modifiedTime"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+    }
+
     private fun a1(title: String): String = "'" + title.replace("'", "''") + "'"
 
     private fun enc(value: String): String = URLEncoder.encode(value, "UTF-8").replace("+", "%20")
@@ -147,7 +176,11 @@ class GoogleDriveSheetsApi(
         httpClient.newCall(reqBuilder.build()).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             if (resp.code == 401 && retryOn401) {
-                val refreshed = oauthManager.refreshAccessTokenIfPossible(clientIdForRefresh, clientSecretForRefresh)
+                val refreshed = oauthManager.refreshAccessTokenIfPossible(
+                    clientId = clientIdForRefresh,
+                    clientSecret = clientSecretForRefresh,
+                    forceInvalidateCurrentToken = true
+                )
                 if (refreshed) {
                     return@withContext gFetch(
                         url = url,
@@ -230,12 +263,12 @@ class GoogleDriveSheetsApi(
         }.orEmpty()
         val taskTab = tabs.firstOrNull { it.title == "Task Log" } ?: SheetTabMeta(0, "Task Log")
 
-        // Write Task Log headers
+        // Write Task Log headers (A:I + optional J: Task ID & K: Updated)
         val taskHeader = listOf(
-            listOf("Date", "Status", "Customer", "Project", "IC / Device", "Description", "Deliverables", "Priority", "Follow-up")
+            listOf("Date", "Status", "Customer", "Project", "IC / Device", "Description", "Deliverables", "Priority", "Follow-up", "Task ID", "Updated")
         )
         gFetch(
-            url = "$SHEETS_API$newSheetId/values/${enc(a1("Task Log") + "!A1:I1")}?valueInputOption=RAW",
+            url = "$SHEETS_API$newSheetId/values/${enc(a1("Task Log") + "!A1:K1")}?valueInputOption=RAW",
             method = "PUT",
             bodyJson = buildValuesPayload(taskHeader),
             clientIdForRefresh = clientId,
@@ -245,15 +278,16 @@ class GoogleDriveSheetsApi(
         // Write default Choice Lists
         saveChoiceLists(newSheetId, ChoiceLists(), clientId, clientSecret)
 
-        // Write Notes headers
-        val notesHeader = listOf(listOf("Tab name", "Language", "Content", "Updated"))
+        // Write Notes headers (A:D + optional E: Tab ID)
+        val notesHeader = listOf(listOf("Tab name", "Language", "Content", "Updated", "Tab ID"))
         gFetch(
-            url = "$SHEETS_API$newSheetId/values/${enc(a1(NOTES_TAB) + "!A1:D1")}?valueInputOption=RAW",
+            url = "$SHEETS_API$newSheetId/values/${enc(a1(NOTES_TAB) + "!A1:E1")}?valueInputOption=RAW",
             method = "PUT",
             bodyJson = buildValuesPayload(notesHeader),
             clientIdForRefresh = clientId,
             clientSecretForRefresh = clientSecret
         )
+        notesTabTitleCache[newSheetId] = NOTES_TAB
 
         return SpreadsheetConnectResult(
             sheetId = newSheetId,
@@ -438,9 +472,13 @@ class GoogleDriveSheetsApi(
     ): Pair<List<TaskItem>, String> {
         val rawValues = fetchTaskSheetValues(sheetId, taskTabTitle, clientId, clientSecret)
         val tasks = rawValues.mapIndexed { idx, row ->
+            val rawDate = row.getOrElse(0) { "" }
+            val rawFollowUp = row.getOrElse(8) { "" }
+            val stableId = row.getOrElse(9) { "" }.trim().ifBlank { UUID.randomUUID().toString() }
+            val updatedAt = row.getOrElse(10) { "" }.trim()
             TaskItem(
-                id = UUID.randomUUID().toString(),
-                date = row.getOrElse(0) { "" },
+                id = stableId,
+                date = TaskDateUtils.normalizeIso(rawDate).ifEmpty { rawDate },
                 status = row.getOrElse(1) { "" },
                 customer = row.getOrElse(2) { "" },
                 project = row.getOrElse(3) { "" },
@@ -448,11 +486,13 @@ class GoogleDriveSheetsApi(
                 description = row.getOrElse(5) { "" },
                 deliverables = row.getOrElse(6) { "" },
                 priority = row.getOrElse(7) { "" },
-                followUp = row.getOrElse(8) { "" },
-                sortOrder = idx
+                followUp = TaskDateUtils.normalizeIso(rawFollowUp).ifEmpty { rawFollowUp },
+                sortOrder = idx,
+                updatedAt = updatedAt
             )
         }
-        return tasks to json.encodeToString(rawValues)
+        val normalizedCore = rawValues.map { it.take(9) }
+        return tasks to json.encodeToString(normalizedCore)
     }
 
     suspend fun fetchRemoteTasks(
@@ -469,16 +509,16 @@ class GoogleDriveSheetsApi(
         clientSecret: String = ""
     ): List<List<String>> {
         val v = gFetch(
-            "$SHEETS_API$sheetId/values/${enc(a1(tabTitle) + "!A2:I")}?valueRenderOption=FORMATTED_VALUE",
+            "$SHEETS_API$sheetId/values/${enc(a1(tabTitle) + "!A2:K")}?valueRenderOption=FORMATTED_VALUE",
             clientIdForRefresh = clientId,
             clientSecretForRefresh = clientSecret
         )
         val arr = v["values"]?.jsonArray ?: return emptyList()
         return arr.map { row ->
-            (0 until 9).map { colIdx ->
+            (0 until 11).map { colIdx ->
                 row.jsonArray.getOrNull(colIdx)?.jsonPrimitive?.content ?: ""
             }
-        }.filter { row -> row.any { it.trim().isNotEmpty() } }
+        }.filter { row -> row.take(9).any { it.trim().isNotEmpty() } }
     }
 
     suspend fun saveTasksSafe(
@@ -492,14 +532,14 @@ class GoogleDriveSheetsApi(
         clientId: String,
         clientSecret: String = ""
     ): SaveTasksOutcome {
-        // External-change guard
-        if (!forceOverwrite && lastSheetValuesJson.isNotBlank()) {
-            val currentRemote = runCatching { fetchTaskSheetValues(sheetId, taskTabTitle, clientId, clientSecret) }.getOrNull()
-            if (currentRemote != null) {
-                val currentRemoteJson = json.encodeToString(currentRemote)
-                if (currentRemoteJson != lastSheetValuesJson) {
-                    return SaveTasksOutcome.ConflictDetected
-                }
+        // Single Sheet read for both conflict guard and trailing-row clear count (Bug A-12 fix)
+        val currentRemote = runCatching {
+            fetchTaskSheetValues(sheetId, taskTabTitle, clientId, clientSecret)
+        }.getOrNull()
+        if (!forceOverwrite && lastSheetValuesJson.isNotBlank() && currentRemote != null) {
+            val currentRemoteCoreJson = json.encodeToString(currentRemote.map { it.take(9) })
+            if (currentRemoteCoreJson != lastSheetValuesJson) {
+                return SaveTasksOutcome.ConflictDetected
             }
         }
 
@@ -518,14 +558,31 @@ class GoogleDriveSheetsApi(
             }
         }
 
+        val nowIso = Instant.now().toString()
         val sorted = tasks.sortedBy { it.date.ifBlank { "9999-99-99" } }
         val values = sorted.map { t ->
             listOf(
-                t.date, t.status, t.customer, t.project, t.ic,
-                t.description, t.deliverables, t.priority, t.followUp
+                TaskDateUtils.normalizeIso(t.date).ifEmpty { t.date },
+                t.status,
+                t.customer,
+                t.project,
+                t.ic,
+                t.description,
+                t.deliverables,
+                t.priority,
+                TaskDateUtils.normalizeIso(t.followUp).ifEmpty { t.followUp },
+                t.id.ifBlank { UUID.randomUUID().toString() },
+                t.updatedAt.ifBlank { nowIso }
             )
         }
-        writeTaskValues(sheetId, taskTabTitle, values, clientId, clientSecret)
+        writeTaskValues(
+            sheetId = sheetId,
+            taskTabTitle = taskTabTitle,
+            values = values,
+            clientId = clientId,
+            clientSecret = clientSecret,
+            knownRemoteRowCount = currentRemote?.size
+        )
 
         if (snapshotCreated) {
             runCatching {
@@ -535,12 +592,10 @@ class GoogleDriveSheetsApi(
             }
         }
 
-        val updatedRemoteJson = runCatching {
-            json.encodeToString(fetchTaskSheetValues(sheetId, taskTabTitle, clientId, clientSecret))
-        }.getOrElse { json.encodeToString(values) }
+        val updatedCoreJson = json.encodeToString(values.map { it.take(9) })
 
         return SaveTasksOutcome.Success(
-            newLastSheetValuesJson = updatedRemoteJson,
+            newLastSheetValuesJson = updatedCoreJson,
             snapshotCreated = snapshotCreated,
             warning = warnings.joinToString("; ").takeIf { it.isNotBlank() }
         )
@@ -551,22 +606,25 @@ class GoogleDriveSheetsApi(
         taskTabTitle: String,
         values: List<List<String>>,
         clientId: String,
-        clientSecret: String = ""
+        clientSecret: String = "",
+        knownRemoteRowCount: Int? = null
     ) {
-        var oldLen = values.size
-        runCatching {
-            val cur = gFetch(
-                "$SHEETS_API$sheetId/values/${enc(a1(taskTabTitle) + "!A2:I")}",
-                clientIdForRefresh = clientId,
-                clientSecretForRefresh = clientSecret
-            )
-            oldLen = cur["values"]?.jsonArray?.size ?: values.size
+        var oldLen = knownRemoteRowCount ?: values.size
+        if (knownRemoteRowCount == null) {
+            runCatching {
+                val cur = gFetch(
+                    "$SHEETS_API$sheetId/values/${enc(a1(taskTabTitle) + "!A2:K")}",
+                    clientIdForRefresh = clientId,
+                    clientSecretForRefresh = clientSecret
+                )
+                oldLen = cur["values"]?.jsonArray?.size ?: values.size
+            }
         }
 
         if (values.isEmpty()) {
             if (oldLen > 0) {
                 gFetch(
-                    "$SHEETS_API$sheetId/values/${enc(a1(taskTabTitle) + "!A2:I${oldLen + 1}")}:clear",
+                    "$SHEETS_API$sheetId/values/${enc(a1(taskTabTitle) + "!A2:K${oldLen + 1}")}:clear",
                     method = "POST",
                     bodyJson = "{}",
                     clientIdForRefresh = clientId,
@@ -575,7 +633,7 @@ class GoogleDriveSheetsApi(
             }
         } else {
             gFetch(
-                "$SHEETS_API$sheetId/values/${enc(a1(taskTabTitle) + "!A2:I${values.size + 1}")}?valueInputOption=USER_ENTERED",
+                "$SHEETS_API$sheetId/values/${enc(a1(taskTabTitle) + "!A2:K${values.size + 1}")}?valueInputOption=RAW",
                 method = "PUT",
                 bodyJson = buildValuesPayload(values),
                 clientIdForRefresh = clientId,
@@ -583,7 +641,7 @@ class GoogleDriveSheetsApi(
             )
             if (oldLen > values.size) {
                 gFetch(
-                    "$SHEETS_API$sheetId/values/${enc(a1(taskTabTitle) + "!A${values.size + 2}:I${oldLen + 1}")}:clear",
+                    "$SHEETS_API$sheetId/values/${enc(a1(taskTabTitle) + "!A${values.size + 2}:K${oldLen + 1}")}:clear",
                     method = "POST",
                     bodyJson = "{}",
                     clientIdForRefresh = clientId,
@@ -615,14 +673,14 @@ class GoogleDriveSheetsApi(
     }
 
     private suspend fun snapshotVersion(sheetId: String, taskSheetId: Int, clientId: String, clientSecret: String = "") {
-        val stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH.mm.ss"))
+        val randSuffix = UUID.randomUUID().toString().take(4)
+        val stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH.mm.ss.SSS")) + "-$randSuffix"
         val payload = buildJsonObject {
             put("requests", buildJsonArray {
                 add(buildJsonObject {
                     put("duplicateSheet", buildJsonObject {
                         put("sourceSheetId", taskSheetId)
                         put("newSheetName", "$BACKUP_PREFIX$stamp")
-                        put("insertSheetIndex", 9)
                     })
                 })
             })
@@ -739,7 +797,7 @@ class GoogleDriveSheetsApi(
 
         httpClient.newCall(req).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
-            if (resp.code == 401 && retryOn401 && oauthManager.refreshAccessTokenIfPossible(clientId, clientSecret)) {
+            if (resp.code == 401 && retryOn401 && oauthManager.refreshAccessTokenIfPossible(clientId, clientSecret, forceInvalidateCurrentToken = true)) {
                 return@withContext uploadDeliverableAttachment(
                     sheetId = sheetId,
                     fileName = fileName,
@@ -772,46 +830,51 @@ class GoogleDriveSheetsApi(
         clientSecret: String = "",
         knownTabs: List<SheetTabMeta>? = null
     ): RemoteNotesResult {
-        val resolvedTitle = knownTabs?.firstOrNull { it.title.trim().equals(NOTES_TAB, ignoreCase = true) }?.title
+        val knownNotesTitle = knownTabs?.firstOrNull { it.title.trim().equals(NOTES_TAB, ignoreCase = true) }?.title
+        if (knownTabs != null && knownNotesTitle == null) {
+            return RemoteNotesResult(emptyList(), null, 0)
+        }
+        val resolvedTitle = knownNotesTitle
             ?: notesTabTitleCache[sheetId]
-            ?: runCatching { findTabTitleIgnoreCase(sheetId, NOTES_TAB, clientId, clientSecret) }.getOrNull()
-            ?: NOTES_TAB
+            ?: findTabTitleIgnoreCase(sheetId, NOTES_TAB, clientId, clientSecret)
+            ?: return RemoteNotesResult(emptyList(), null, 0)
         notesTabTitleCache[sheetId] = resolvedTitle
 
         val v = try {
             gFetch(
-                "$SHEETS_API$sheetId/values/${enc(a1(resolvedTitle) + "!A2:D")}",
+                "$SHEETS_API$sheetId/values/${enc(a1(resolvedTitle) + "!A2:E")}",
                 clientIdForRefresh = clientId,
                 clientSecretForRefresh = clientSecret
             )
         } catch (err: GoogleApiException) {
-            if (err.httpCode == 400 || err.httpCode == 404) {
-                return RemoteNotesResult(emptyList(), null, 0)
+            if (err.httpCode == 400) {
+                notesTabTitleCache.remove(sheetId)
+                val refreshedTitle = findTabTitleIgnoreCase(sheetId, NOTES_TAB, clientId, clientSecret)
+                if (refreshedTitle == null) {
+                    return RemoteNotesResult(emptyList(), null, 0)
+                }
+                notesTabTitleCache[sheetId] = refreshedTitle
+                if (refreshedTitle != resolvedTitle) {
+                    gFetch(
+                        "$SHEETS_API$sheetId/values/${enc(a1(refreshedTitle) + "!A2:E")}",
+                        clientIdForRefresh = clientId,
+                        clientSecretForRefresh = clientSecret
+                    )
+                } else {
+                    throw err
+                }
+            } else {
+                throw err
             }
-            throw err
         }
 
         val arr = v["values"]?.jsonArray ?: return RemoteNotesResult(emptyList(), null, 0)
-        var maxUpdatedAt: String? = null
-        val tabs = arr.mapIndexedNotNull { idx, row ->
-            val name = row.jsonArray.getOrNull(0)?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
-                ?: return@mapIndexedNotNull null
-            val lang = row.jsonArray.getOrNull(1)?.jsonPrimitive?.content ?: NovaLanguage.TEXT.id
-            val content = row.jsonArray.getOrNull(2)?.jsonPrimitive?.content ?: ""
-            val updatedAt = row.jsonArray.getOrNull(3)?.jsonPrimitive?.content?.trim().orEmpty()
-            if (updatedAt.isNotEmpty() && (maxUpdatedAt == null || updatedAt > maxUpdatedAt!!)) {
-                maxUpdatedAt = updatedAt
+        val rawRows = arr.map { row ->
+            (0 until 5).map { colIdx ->
+                row.jsonArray.getOrNull(colIdx)?.jsonPrimitive?.content ?: ""
             }
-            NovaTab(
-                id = UUID.randomUUID().toString(),
-                name = name,
-                langId = NovaLanguage.fromId(lang).id,
-                content = content,
-                savedContent = content,
-                position = idx,
-                updatedAt = updatedAt
-            )
         }
+        val (tabs, maxUpdatedAt) = NovaSyncMerger.decodeNovaSheetRows(rawRows)
         return RemoteNotesResult(
             tabs = tabs,
             updatedAt = maxUpdatedAt,
@@ -826,9 +889,10 @@ class GoogleDriveSheetsApi(
         localDirty: Boolean,
         clientId: String,
         clientSecret: String = "",
-        preloadedRemote: RemoteNotesResult? = null
+        preloadedRemote: RemoteNotesResult? = null,
+        knownTabs: List<SheetTabMeta>? = null
     ): NovaSheetSyncResult {
-        val remote = preloadedRemote ?: loadNotesFromSheetWithMeta(sheetId, clientId, clientSecret)
+        val remote = preloadedRemote ?: loadNotesFromSheetWithMeta(sheetId, clientId, clientSecret, knownTabs)
         val merge = NovaSyncMerger.mergeTabSets(
             base = baseTabs,
             local = localTabs,
@@ -883,26 +947,17 @@ class GoogleDriveSheetsApi(
         clientId: String,
         clientSecret: String = ""
     ): PushNotesResult {
-        val notesTitle = ensureTabIgnoreCase(sheetId, NOTES_TAB, clientId, clientSecret)
+        var notesTitle = ensureTabIgnoreCase(sheetId, NOTES_TAB, clientId, clientSecret)
         notesTabTitleCache[sheetId] = notesTitle
 
-        var truncated = false
         val now = Instant.now().toString()
-        val rows = mutableListOf(listOf("Tab name", "Language", "Content", "Updated"))
-        tabs.forEach { t ->
-            var c = t.content
-            if (c.length > NOTE_CELL_LIMIT) {
-                c = c.take(NOTE_CELL_LIMIT)
-                truncated = true
-            }
-            rows.add(listOf(t.name.ifBlank { "Untitled" }, t.langId, c, t.updatedAt.ifBlank { now }))
-        }
+        val (rows, _) = NovaSyncMerger.encodeNovaTabsToSheetRows(tabs, now, NOTE_CELL_LIMIT)
 
         var oldNotes = if (knownRawRowCount != null) knownRawRowCount + 1 else rows.size
         if (knownRawRowCount == null) {
             runCatching {
                 val cur = gFetch(
-                    "$SHEETS_API$sheetId/values/${enc(a1(notesTitle) + "!A1:D")}",
+                    "$SHEETS_API$sheetId/values/${enc(a1(notesTitle) + "!A1:E")}",
                     clientIdForRefresh = clientId,
                     clientSecretForRefresh = clientSecret
                 )
@@ -910,16 +965,33 @@ class GoogleDriveSheetsApi(
             }
         }
 
-        gFetch(
-            "$SHEETS_API$sheetId/values/${enc(a1(notesTitle) + "!A1:D${rows.size}")}?valueInputOption=RAW",
-            method = "PUT",
-            bodyJson = buildValuesPayload(rows),
-            clientIdForRefresh = clientId,
-            clientSecretForRefresh = clientSecret
-        )
+        try {
+            gFetch(
+                "$SHEETS_API$sheetId/values/${enc(a1(notesTitle) + "!A1:E${rows.size}")}?valueInputOption=RAW",
+                method = "PUT",
+                bodyJson = buildValuesPayload(rows),
+                clientIdForRefresh = clientId,
+                clientSecretForRefresh = clientSecret
+            )
+        } catch (err: GoogleApiException) {
+            if (err.httpCode == 400) {
+                notesTabTitleCache.remove(sheetId)
+                notesTitle = ensureTabIgnoreCase(sheetId, NOTES_TAB, clientId, clientSecret)
+                notesTabTitleCache[sheetId] = notesTitle
+                gFetch(
+                    "$SHEETS_API$sheetId/values/${enc(a1(notesTitle) + "!A1:E${rows.size}")}?valueInputOption=RAW",
+                    method = "PUT",
+                    bodyJson = buildValuesPayload(rows),
+                    clientIdForRefresh = clientId,
+                    clientSecretForRefresh = clientSecret
+                )
+            } else {
+                throw err
+            }
+        }
         if (oldNotes > rows.size) {
             gFetch(
-                "$SHEETS_API$sheetId/values/${enc(a1(notesTitle) + "!A${rows.size + 1}:D$oldNotes")}:clear",
+                "$SHEETS_API$sheetId/values/${enc(a1(notesTitle) + "!A${rows.size + 1}:E$oldNotes")}:clear",
                 method = "POST",
                 bodyJson = "{}",
                 clientIdForRefresh = clientId,
@@ -927,7 +999,6 @@ class GoogleDriveSheetsApi(
             )
         }
 
-        // Non-blocking Drive file mirroring (matches web Ei): never fails the Sheet sync
         val driveMirrorWarning = runCatching {
             pushNoteFilesToDrive(tabs, clientId, clientSecret)
             null
@@ -936,7 +1007,7 @@ class GoogleDriveSheetsApi(
             err.message ?: "Drive file mirror skipped"
         }
         return PushNotesResult(
-            truncated = truncated,
+            truncated = false,
             updatedAt = now,
             driveMirrorWarning = driveMirrorWarning
         )
@@ -969,7 +1040,12 @@ class GoogleDriveSheetsApi(
         return id
     }
 
-    private suspend fun pushNoteFilesToDrive(tabs: List<NovaTab>, clientId: String, clientSecret: String = "") = withContext(Dispatchers.IO) {
+    private suspend fun pushNoteFilesToDrive(
+        tabs: List<NovaTab>,
+        clientId: String,
+        clientSecret: String = "",
+        retryOn401: Boolean = true
+    ): Unit = withContext(Dispatchers.IO) {
         val tok = oauthManager.accessToken ?: return@withContext
         val folderId = ensureNotesFolder(clientId, clientSecret)
         val usedNames = mutableSetOf<String>()
@@ -990,7 +1066,6 @@ class GoogleDriveSheetsApi(
             }
             usedNames.add(fileName)
 
-            // Skip Drive upload if this file's content hasn't changed since last mirror
             if (driveMirroredContentCache[fileName] == t.content) continue
 
             val existingId = driveFileIdCache[fileName] ?: run {
@@ -1000,6 +1075,7 @@ class GoogleDriveSheetsApi(
                 search["files"]?.jsonArray?.firstOrNull()?.jsonObject?.get("id")?.jsonPrimitive?.content
             }
 
+            var hit401 = false
             if (!existingId.isNullOrBlank()) {
                 val req = Request.Builder()
                     .url("$DRIVE_UPLOAD/$existingId?uploadType=media")
@@ -1007,7 +1083,8 @@ class GoogleDriveSheetsApi(
                     .patch(t.content.toRequestBody("text/plain; charset=UTF-8".toMediaType()))
                     .build()
                 httpClient.newCall(req).execute().use { resp ->
-                    if (resp.isSuccessful) {
+                    if (resp.code == 401) hit401 = true
+                    else if (resp.isSuccessful) {
                         driveFileIdCache[fileName] = existingId
                         driveMirroredContentCache[fileName] = t.content
                     }
@@ -1029,7 +1106,8 @@ class GoogleDriveSheetsApi(
                     .build()
                 httpClient.newCall(req).execute().use { resp ->
                     val raw = resp.body?.string().orEmpty()
-                    if (resp.isSuccessful) {
+                    if (resp.code == 401) hit401 = true
+                    else if (resp.isSuccessful) {
                         runCatching {
                             json.parseToJsonElement(raw).jsonObject["id"]?.jsonPrimitive?.content
                         }.getOrNull()?.let { createdId ->
@@ -1037,6 +1115,27 @@ class GoogleDriveSheetsApi(
                         }
                         driveMirroredContentCache[fileName] = t.content
                     }
+                }
+            }
+            if (hit401 && retryOn401 && oauthManager.refreshAccessTokenIfPossible(clientId, clientSecret, forceInvalidateCurrentToken = true)) {
+                pushNoteFilesToDrive(tabs, clientId, clientSecret, retryOn401 = false)
+                return@withContext
+            }
+        }
+
+        val orphanNames = driveFileIdCache.keys.filter { it !in usedNames }
+        for (orphan in orphanNames) {
+            val fileId = driveFileIdCache.remove(orphan)
+            driveMirroredContentCache.remove(orphan)
+            if (!fileId.isNullOrBlank()) {
+                runCatching {
+                    gFetch(
+                        url = "$DRIVE_FILES/$fileId",
+                        method = "PATCH",
+                        bodyJson = "{\"trashed\":true}",
+                        clientIdForRefresh = clientId,
+                        clientSecretForRefresh = clientSecret
+                    )
                 }
             }
         }
@@ -1065,6 +1164,9 @@ class GoogleDriveSheetsApi(
         clientId: String,
         clientSecret: String = ""
     ): String {
+        if (title.equals(NOTES_TAB, ignoreCase = true)) {
+            notesTabTitleCache[sheetId]?.let { return it }
+        }
         val existingTitle = findTabTitleIgnoreCase(sheetId, title, clientId, clientSecret)
         if (!existingTitle.isNullOrBlank()) return existingTitle
         ensureTab(sheetId, title, clientId, clientSecret)

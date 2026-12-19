@@ -18,12 +18,14 @@ import androidx.compose.ui.text.withStyle
  * and auto-linkifies bare URLs, www. domains, and email addresses safely into Compose AnnotatedString.
  */
 object RichTextMarkdown {
-    private val mdLinkRegex = Regex("""\[([^\]]+)\]\((https?://[^\s)]+|www\.[^\s)]+)\)""")
+    private val mdLinkRegex = Regex(
+        """\[([^\]]+)\]\((https?://[^\s)]+(?:\([^\s)]*\)[^\s)]*)*|www\.[^\s)]+(?:\([^\s)]*\)[^\s)]*)*|mailto:[^\s)]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\)"""
+    )
     private val bareUrlOrEmailRegex = Regex(
         """\bhttps?://[^\s<]+|\bwww\.[^\s<]+|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"""
     )
     private val inlineStyleRegex = Regex(
-        """\*\*([^*]+)\*\*|__([^_]+)__|\*([^*]+)\*|`([^`]+)`"""
+        """\*\*([^*]+)\*\*|(?<![A-Za-z0-9_])__([^_]+)__(?![A-Za-z0-9_])|\*([^*]+)\*|`([^`]+)`"""
     )
 
     fun toAnnotatedString(
@@ -47,7 +49,12 @@ object RichTextMarkdown {
                 }
                 val label = m.groupValues[1]
                 val rawUrl = m.groupValues[2]
-                val href = if (rawUrl.startsWith("www.", ignoreCase = true)) "https://$rawUrl" else rawUrl
+                val href = when {
+                    rawUrl.startsWith("www.", ignoreCase = true) -> "https://$rawUrl"
+                    rawUrl.startsWith("mailto:", ignoreCase = true) -> rawUrl
+                    rawUrl.contains("@") && !rawUrl.startsWith("http", ignoreCase = true) -> "mailto:$rawUrl"
+                    else -> rawUrl
+                }
                 withLink(
                     LinkAnnotation.Url(
                         url = href,
@@ -84,9 +91,16 @@ object RichTextMarkdown {
             }
             var token = m.value
             var trailing = ""
-            while (token.isNotEmpty() && token.last() in charArrayOf('.', ',', ';', ':', '!', '?', ')', ']')) {
-                trailing = token.last() + trailing
-                token = token.dropLast(1)
+            while (token.isNotEmpty()) {
+                val last = token.last()
+                val unbalancedCloseParen = last == ')' && token.count { it == ')' } > token.count { it == '(' }
+                val unbalancedCloseBracket = last == ']' && token.count { it == ']' } > token.count { it == '[' }
+                if (last in charArrayOf('.', ',', ';', ':', '!', '?') || unbalancedCloseParen || unbalancedCloseBracket) {
+                    trailing = last + trailing
+                    token = token.dropLast(1)
+                } else {
+                    break
+                }
             }
             val href = when {
                 token.startsWith("www.", ignoreCase = true) -> "https://$token"

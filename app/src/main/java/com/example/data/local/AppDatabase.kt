@@ -10,6 +10,8 @@ import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.Transaction
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import android.content.Context
 import com.example.model.NovaTab
 import com.example.model.TaskItem
@@ -30,7 +32,8 @@ data class TaskEntity(
     val deliverables: String,
     val priority: String,
     val followUp: String,
-    val sortOrder: Int
+    val sortOrder: Int,
+    val updatedAt: String = ""
 ) {
     fun toModel(): TaskItem = TaskItem(
         id = id,
@@ -43,7 +46,8 @@ data class TaskEntity(
         deliverables = deliverables,
         priority = priority,
         followUp = followUp,
-        sortOrder = sortOrder
+        sortOrder = sortOrder,
+        updatedAt = updatedAt
     )
 
     companion object {
@@ -58,7 +62,8 @@ data class TaskEntity(
             deliverables = item.deliverables,
             priority = item.priority,
             followUp = item.followUp,
-            sortOrder = index
+            sortOrder = index,
+            updatedAt = item.updatedAt
         )
     }
 }
@@ -104,7 +109,8 @@ data class NovaTabEntity(
     val content: String,
     val savedContent: String,
     val langId: String,
-    val position: Int
+    val position: Int,
+    val updatedAt: String = ""
 ) {
     fun toModel(): NovaTab = NovaTab(
         id = id,
@@ -112,7 +118,8 @@ data class NovaTabEntity(
         content = content,
         savedContent = savedContent,
         langId = langId,
-        position = position
+        position = position,
+        updatedAt = updatedAt
     )
 
     companion object {
@@ -122,7 +129,8 @@ data class NovaTabEntity(
             content = tab.content,
             savedContent = tab.savedContent,
             langId = tab.langId,
-            position = pos
+            position = pos,
+            updatedAt = tab.updatedAt
         )
     }
 }
@@ -195,13 +203,20 @@ interface AppDao {
 
 @Database(
     entities = [TaskEntity::class, TrashEntity::class, SnapshotEntity::class, NovaTabEntity::class],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun appDao(): AppDao
 
     companion object {
+        private val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE nova_tabs ADD COLUMN updatedAt TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE tasks ADD COLUMN updatedAt TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         @Volatile
         private var INSTANCE: AppDatabase? = null
 
@@ -211,7 +226,10 @@ abstract class AppDatabase : RoomDatabase() {
                     context.applicationContext,
                     AppDatabase::class.java,
                     "task_tracker_novapad.db"
-                ).build().also { INSTANCE = it }
+                )
+                    .addMigrations(MIGRATION_1_2)
+                    .build()
+                    .also { INSTANCE = it }
             }
         }
     }
