@@ -7,13 +7,13 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -32,8 +32,6 @@ import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Repeat
 import androidx.compose.material3.AssistChip
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -41,13 +39,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -55,8 +53,11 @@ import androidx.compose.ui.unit.dp
 import com.example.model.TaskDateUtils
 import com.example.model.TaskItem
 import com.example.model.TimelineBucket
+import com.example.ui.theme.GlassSurfaceCard
+import com.example.ui.theme.LocalGlassTokens
 import com.example.ui.theme.OverdueRowDark
 import com.example.ui.theme.OverdueRowLight
+import com.example.ui.theme.ResponsiveMetrics
 import com.example.ui.theme.StatusAmberBgDark
 import com.example.ui.theme.StatusAmberBgLight
 import com.example.ui.theme.StatusAmberTextDark
@@ -89,102 +90,112 @@ fun KanbanBoardView(
     onRepeatWeekly: (TaskItem) -> Unit,
     onDeleteToTrash: (TaskItem) -> Unit
 ) {
+    val tokens = LocalGlassTokens.current
+    val dark = tokens.isDark
     val columns = remember(statuses, tasks) {
         (statuses + tasks.map { it.status }.filter { it.isNotBlank() })
             .distinct()
             .ifEmpty { listOf("Planned", "In Progress", "Blocked", "Done") }
     }
 
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .horizontalScroll(rememberScrollState())
-            .testTag("kanban_board_view"),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalAlignment = Alignment.Top
-    ) {
-        columns.forEachIndexed { colIndex, statusName ->
-            val colTasks = tasks.filter {
-                if (colIndex == 0 && it.status.isBlank()) true else it.status == statusName
-            }
-            val (chipBg, chipFg) = statusChipColors(statusName, darkTheme)
+    val fontScale = LocalDensity.current.fontScale
 
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                modifier = Modifier.width(296.dp)
-            ) {
-                Column(
-                    modifier = Modifier.padding(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        val metrics = remember(maxWidth, maxHeight, fontScale) {
+            ResponsiveMetrics.compute(maxWidth.value, maxHeight.value, fontScale)
+        }
+        val colWidth = metrics.kanbanColumnWidthDp.dp
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .testTag("kanban_board_view"),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.Top
+        ) {
+            columns.forEachIndexed { colIndex, statusName ->
+                val colTasks = tasks.filter {
+                    if (colIndex == 0 && it.status.isBlank()) true else it.status == statusName
+                }
+                val (chipBg, chipFg) = statusChipColors(statusName, dark)
+
+                GlassSurfaceCard(
+                    overrideColor = tokens.surfaceBg.copy(alpha = if (tokens.isGlass) 0.72f else 0.92f),
+                    modifier = Modifier.width(colWidth)
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    Column(
+                        modifier = Modifier.padding(tokens.cardPadding),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = chipBg
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Text(
-                                text = statusName,
-                                color = chipFg,
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                            )
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = chipBg
+                            ) {
+                                Text(
+                                    text = statusName,
+                                    color = chipFg,
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
+                            }
+                            Surface(
+                                shape = CircleShape,
+                                color = tokens.controlBg,
+                                border = BorderStroke(0.75.dp, tokens.borderColor)
+                            ) {
+                                Text(
+                                    text = colTasks.size.toString(),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                )
+                            }
+                            Spacer(Modifier.weight(1f))
+                            IconButton(
+                                onClick = { onAddTaskInStatus(statusName) },
+                                modifier = Modifier.size(30.dp)
+                            ) {
+                                Icon(
+                                    Icons.Outlined.Add,
+                                    contentDescription = "Add task in $statusName",
+                                    tint = tokens.accent,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
-                        Surface(
-                            shape = CircleShape,
-                            color = MaterialTheme.colorScheme.surface
-                        ) {
-                            Text(
-                                text = colTasks.size.toString(),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                            )
-                        }
-                        Spacer(Modifier.weight(1f))
-                        IconButton(
-                            onClick = { onAddTaskInStatus(statusName) },
-                            modifier = Modifier.size(30.dp)
-                        ) {
-                            Icon(
-                                Icons.Outlined.Add,
-                                contentDescription = "Add task in $statusName",
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
 
-                    if (colTasks.isEmpty()) {
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.6f),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(
-                                text = "No tasks in $statusName",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(14.dp)
-                            )
-                        }
-                    } else {
-                        colTasks.forEach { task ->
-                            KanbanTaskCard(
-                                task = task,
-                                darkTheme = darkTheme,
-                                prevStatus = columns.getOrNull(colIndex - 1),
-                                nextStatus = columns.getOrNull(colIndex + 1),
-                                onMoveStatus = { target -> onMoveStatus(task, target) },
-                                onEdit = { onEdit(task) },
-                                onRepeatWeekly = { onRepeatWeekly(task) },
-                                onDeleteToTrash = { onDeleteToTrash(task) }
-                            )
+                        if (colTasks.isEmpty()) {
+                            Surface(
+                                shape = RoundedCornerShape(tokens.controlCornerRadius),
+                                color = tokens.controlBg,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = "No tasks in $statusName",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(14.dp)
+                                )
+                            }
+                        } else {
+                            colTasks.forEach { task ->
+                                KanbanTaskCard(
+                                    task = task,
+                                    darkTheme = dark,
+                                    prevStatus = columns.getOrNull(colIndex - 1),
+                                    nextStatus = columns.getOrNull(colIndex + 1),
+                                    onMoveStatus = { target -> onMoveStatus(task, target) },
+                                    onEdit = { onEdit(task) },
+                                    onRepeatWeekly = { onRepeatWeekly(task) },
+                                    onDeleteToTrash = { onDeleteToTrash(task) }
+                                )
+                            }
                         }
                     }
                 }
@@ -204,23 +215,24 @@ private fun KanbanTaskCard(
     onRepeatWeekly: () -> Unit,
     onDeleteToTrash: () -> Unit
 ) {
+    val tokens = LocalGlassTokens.current
     val overdue = TaskDateUtils.isOverdue(task)
     val cardBg = if (overdue) {
-        if (darkTheme) OverdueRowDark else OverdueRowLight
+        (if (darkTheme) OverdueRowDark else OverdueRowLight).copy(alpha = if (tokens.isGlass) 0.90f else 1f)
     } else {
-        MaterialTheme.colorScheme.surface
+        null
     }
 
-    Card(
-        shape = RoundedCornerShape(12.dp),
-        colors = CardDefaults.cardColors(containerColor = cardBg),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+    GlassSurfaceCard(
+        strong = true,
+        overrideColor = cardBg,
+        shape = RoundedCornerShape(tokens.controlCornerRadius),
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onEdit)
     ) {
         Column(
-            modifier = Modifier.padding(10.dp),
+            modifier = Modifier.padding(tokens.cardPadding),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Row(
@@ -237,14 +249,15 @@ private fun KanbanTaskCard(
                         else -> if (darkTheme) StatusAmberTextDark else StatusAmberTextLight
                     }
                     Surface(
-                        shape = RoundedCornerShape(6.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant
+                        shape = RoundedCornerShape(10.dp),
+                        color = tokens.controlBg,
+                        border = BorderStroke(0.75.dp, tokens.borderColor)
                     ) {
                         Text(
                             text = task.priority,
                             style = MaterialTheme.typography.labelSmall,
                             color = prioColor,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
                         )
                     }
                 }
@@ -267,7 +280,7 @@ private fun KanbanTaskCard(
                 Text(
                     text = metaParts.joinToString(" • "),
                     style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary,
+                    color = tokens.accent,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -305,7 +318,7 @@ private fun KanbanTaskCard(
                 }
             }
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            HorizontalDivider(color = tokens.borderColor.copy(alpha = 0.6f))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -320,7 +333,7 @@ private fun KanbanTaskCard(
                             Icons.AutoMirrored.Outlined.ArrowBack,
                             contentDescription = "Move to $prevStatus",
                             modifier = Modifier.size(16.dp),
-                            tint = MaterialTheme.colorScheme.primary
+                            tint = tokens.accent
                         )
                     }
                 }
@@ -333,7 +346,7 @@ private fun KanbanTaskCard(
                             Icons.AutoMirrored.Outlined.ArrowForward,
                             contentDescription = "Move to $nextStatus",
                             modifier = Modifier.size(16.dp),
-                            tint = MaterialTheme.colorScheme.primary
+                            tint = tokens.accent
                         )
                     }
                 }
@@ -346,7 +359,7 @@ private fun KanbanTaskCard(
                         Icons.Outlined.Repeat,
                         contentDescription = "Complete and repeat weekly",
                         modifier = Modifier.size(16.dp),
-                        tint = MaterialTheme.colorScheme.primary
+                        tint = tokens.accent
                     )
                 }
                 IconButton(onClick = onDeleteToTrash, modifier = Modifier.size(30.dp)) {
@@ -372,6 +385,8 @@ fun FollowUpTimelineView(
     onEdit: (TaskItem) -> Unit,
     onRepeatWeekly: (TaskItem) -> Unit
 ) {
+    val tokens = LocalGlassTokens.current
+    val dark = tokens.isDark
     val today = remember { TaskDateUtils.todayIso() }
     val grouped = remember(tasks, today) {
         val map = LinkedHashMap<TimelineBucket, MutableList<TaskItem>>()
@@ -397,106 +412,140 @@ fun FollowUpTimelineView(
         )
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("followup_timeline_view"),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        TimelineBucket.entries.forEach { bucket ->
-            val bucketTasks = grouped[bucket].orEmpty()
-            val (badgeBg, badgeFg) = timelineBucketColors(bucket, darkTheme)
-            val isExpanded = expandedState[bucket] ?: true
+    val fontScale = LocalDensity.current.fontScale
 
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable { expandedState[bucket] = !isExpanded }
-                            .padding(vertical = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        val metrics = remember(maxWidth, maxHeight, fontScale) {
+            ResponsiveMetrics.compute(maxWidth.value, maxHeight.value, fontScale)
+        }
+        val rowCols = if (metrics.listGridColumns >= 2) 2 else 1
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("followup_timeline_view"),
+            verticalArrangement = Arrangement.spacedBy(tokens.itemSpacing)
+        ) {
+            TimelineBucket.entries.forEach { bucket ->
+                val bucketTasks = grouped[bucket].orEmpty()
+                val (badgeBg, badgeFg) = timelineBucketColors(bucket, dark)
+                val isExpanded = expandedState[bucket] ?: true
+
+                GlassSurfaceCard(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier.padding(tokens.cardPadding),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Box(
+                        Row(
                             modifier = Modifier
-                                .size(10.dp)
-                                .clip(CircleShape)
-                                .background(badgeFg)
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = bucket.title,
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = bucket.subtitle,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = badgeBg
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { expandedState[bucket] = !isExpanded }
+                                .padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Text(
-                                text = bucketTasks.size.toString(),
-                                color = badgeFg,
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                            Box(
+                                modifier = Modifier
+                                    .size(10.dp)
+                                    .clip(CircleShape)
+                                    .background(badgeFg)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = bucket.title,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = bucket.subtitle,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = badgeBg
+                            ) {
+                                Text(
+                                    text = bucketTasks.size.toString(),
+                                    color = badgeFg,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                                )
+                            }
+                            Icon(
+                                imageVector = if (isExpanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                                contentDescription = if (isExpanded) "Collapse section" else "Expand section",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        Icon(
-                            imageVector = if (isExpanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
-                            contentDescription = if (isExpanded) "Collapse section" else "Expand section",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
 
-                    AnimatedVisibility(visible = isExpanded) {
-                        if (bucketTasks.isEmpty()) {
-                            Text(
-                                text = "Nothing in ${bucket.title.lowercase()}.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(top = 4.dp, bottom = 2.dp)
-                            )
-                        } else {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                bucketTasks.forEach { task ->
-                                    TimelineTaskRow(
-                                        task = task,
-                                        today = today,
-                                        darkTheme = darkTheme,
-                                        onMarkDone = { onMarkDone(task) },
-                                        onReschedule = { nextIso -> onReschedule(task, nextIso) },
-                                        onEdit = { onEdit(task) },
-                                        onRepeatWeekly = { onRepeatWeekly(task) }
-                                    )
+                        AnimatedVisibility(visible = isExpanded) {
+                            if (bucketTasks.isEmpty()) {
+                                Text(
+                                    text = "Nothing in ${bucket.title.lowercase()}.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(top = 4.dp, bottom = 2.dp)
+                                )
+                            } else if (rowCols <= 1) {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    bucketTasks.forEach { task ->
+                                        TimelineTaskRow(
+                                            task = task,
+                                            today = today,
+                                            darkTheme = dark,
+                                            onMarkDone = { onMarkDone(task) },
+                                            onReschedule = { nextIso -> onReschedule(task, nextIso) },
+                                            onEdit = { onEdit(task) },
+                                            onRepeatWeekly = { onRepeatWeekly(task) }
+                                        )
+                                    }
+                                }
+                            } else {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    bucketTasks.chunked(rowCols).forEach { pair ->
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.Top
+                                        ) {
+                                            pair.forEach { task ->
+                                                Box(modifier = Modifier.weight(1f)) {
+                                                    TimelineTaskRow(
+                                                        task = task,
+                                                        today = today,
+                                                        darkTheme = dark,
+                                                        onMarkDone = { onMarkDone(task) },
+                                                        onReschedule = { nextIso -> onReschedule(task, nextIso) },
+                                                        onEdit = { onEdit(task) },
+                                                        onRepeatWeekly = { onRepeatWeekly(task) }
+                                                    )
+                                                }
+                                            }
+                                            repeat(rowCols - pair.size) {
+                                                Spacer(Modifier.weight(1f))
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-        }
 
-        if (completedCount > 0) {
-            Text(
-                text = "$completedCount completed task(s) hidden from active follow-up timeline.",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 4.dp)
-            )
+            if (completedCount > 0) {
+                Text(
+                    text = "$completedCount completed task(s) hidden from active follow-up timeline.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 4.dp)
+                )
+            }
         }
     }
 }
@@ -512,18 +561,19 @@ private fun TimelineTaskRow(
     onEdit: () -> Unit,
     onRepeatWeekly: () -> Unit
 ) {
+    val tokens = LocalGlassTokens.current
     val overdue = TaskDateUtils.isOverdue(task)
     val (chipBg, chipFg) = statusChipColors(task.status, darkTheme)
     val baseDate = TaskDateUtils.normalizeIso(task.followUp).ifEmpty { today }
 
     Surface(
-        shape = RoundedCornerShape(10.dp),
+        shape = RoundedCornerShape(tokens.controlCornerRadius),
         color = if (overdue) {
-            if (darkTheme) OverdueRowDark else OverdueRowLight
+            (if (darkTheme) OverdueRowDark else OverdueRowLight).copy(alpha = if (tokens.isGlass) 0.88f else 1f)
         } else {
-            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
+            tokens.controlBg
         },
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        border = BorderStroke(1.dp, tokens.borderColor),
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onEdit)
@@ -570,7 +620,7 @@ private fun TimelineTaskRow(
                 Text(
                     text = metaParts.joinToString(" • "),
                     style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary
+                    color = tokens.accent
                 )
             }
 

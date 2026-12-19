@@ -5,6 +5,7 @@ import com.example.model.NovaLanguage
 import com.example.model.NovaTab
 import com.example.model.TaskItem
 import com.example.model.VersionSnapshot
+import com.example.util.NovaSyncMerger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
@@ -61,6 +62,31 @@ sealed class SaveTasksOutcome {
     data object ConflictDetected : SaveTasksOutcome()
 }
 
+data class RemoteNotesResult(
+    val tabs: List<NovaTab>,
+    val updatedAt: String?,
+    val rawRowCount: Int
+)
+
+data class PushNotesResult(
+    val truncated: Boolean,
+    val updatedAt: String,
+    val driveMirrorWarning: String? = null
+)
+
+data class NovaSheetSyncResult(
+    val mergedTabs: List<NovaTab>,
+    val changedLocally: Boolean,
+    val pushed: Boolean,
+    val truncated: Boolean,
+    val updatedAt: String?,
+    val conflictCount: Int,
+    val remoteUpdatedCount: Int,
+    val remoteAddedCount: Int,
+    val remoteDeletedCount: Int,
+    val driveMirrorWarning: String? = null
+)
+
 class GoogleApiException(message: String, val httpCode: Int = 0) : Exception(message)
 
 class GoogleDriveSheetsApi(
@@ -86,6 +112,12 @@ class GoogleDriveSheetsApi(
             return rawMatch?.groupValues?.get(1)
         }
     }
+
+    private val notesTabTitleCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val driveMirroredContentCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val driveFileIdCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+    @Volatile
+    private var cachedNotesFolderId: String? = null
 
     private fun a1(title: String): String = "'" + title.replace("'", "''") + "'"
 
@@ -273,11 +305,16 @@ class GoogleDriveSheetsApi(
         val taskTab = tabs.firstOrNull { it.title == "Task Log" }
             ?: tabs.firstOrNull {
                 !it.title.startsWith(BACKUP_PREFIX) &&
-                    it.title !in setOf("Lists", "Dashboard", "How To Use", NOTES_TAB)
+                    !it.title.trim().equals(NOTES_TAB, ignoreCase = true) &&
+                    it.title !in setOf("Lists", "Dashboard", "How To Use")
             }
             ?: throw GoogleApiException(
                 "No Task Log tab found in this sheet — create a tab named \"Task Log\" first, then reconnect."
             )
+
+        tabs.firstOrNull { it.title.trim().equals(NOTES_TAB, ignoreCase = true) }?.let { notesMeta ->
+            notesTabTitleCache[sheetId] = notesMeta.title
+        }
 
         return SpreadsheetConnectResult(
             sheetId = sheetId,
@@ -722,36 +759,133 @@ class GoogleDriveSheetsApi(
         }
     }
 
-    suspend fun loadNotesFromSheet(sheetId: String, clientId: String, clientSecret: String = ""): List<NovaTab> {
-        val v = gFetch(
-            "$SHEETS_API$sheetId/values/${enc(a1(NOTES_TAB) + "!A2:D")}",
-            clientIdForRefresh = clientId,
-            clientSecretForRefresh = clientSecret
-        )
-        val arr = v["values"]?.jsonArray ?: return emptyList()
-        return arr.mapIndexedNotNull { idx, row ->
+    suspend fun loadNotesFromSheet(
+        sheetId: String,
+        clientId: String,
+        clientSecret: String = "",
+        knownTabs: List<SheetTabMeta>? = null
+    ): List<NovaTab> = loadNotesFromSheetWithMeta(sheetId, clientId, clientSecret, knownTabs).tabs
+
+    suspend fun loadNotesFromSheetWithMeta(
+        sheetId: String,
+        clientId: String,
+        clientSecret: String = "",
+        knownTabs: List<SheetTabMeta>? = null
+    ): RemoteNotesResult {
+        val resolvedTitle = knownTabs?.firstOrNull { it.title.trim().equals(NOTES_TAB, ignoreCase = true) }?.title
+            ?: notesTabTitleCache[sheetId]
+            ?: runCatching { findTabTitleIgnoreCase(sheetId, NOTES_TAB, clientId, clientSecret) }.getOrNull()
+            ?: NOTES_TAB
+        notesTabTitleCache[sheetId] = resolvedTitle
+
+        val v = try {
+            gFetch(
+                "$SHEETS_API$sheetId/values/${enc(a1(resolvedTitle) + "!A2:D")}",
+                clientIdForRefresh = clientId,
+                clientSecretForRefresh = clientSecret
+            )
+        } catch (err: GoogleApiException) {
+            if (err.httpCode == 400 || err.httpCode == 404) {
+                return RemoteNotesResult(emptyList(), null, 0)
+            }
+            throw err
+        }
+
+        val arr = v["values"]?.jsonArray ?: return RemoteNotesResult(emptyList(), null, 0)
+        var maxUpdatedAt: String? = null
+        val tabs = arr.mapIndexedNotNull { idx, row ->
             val name = row.jsonArray.getOrNull(0)?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
                 ?: return@mapIndexedNotNull null
             val lang = row.jsonArray.getOrNull(1)?.jsonPrimitive?.content ?: NovaLanguage.TEXT.id
             val content = row.jsonArray.getOrNull(2)?.jsonPrimitive?.content ?: ""
+            val updatedAt = row.jsonArray.getOrNull(3)?.jsonPrimitive?.content?.trim().orEmpty()
+            if (updatedAt.isNotEmpty() && (maxUpdatedAt == null || updatedAt > maxUpdatedAt!!)) {
+                maxUpdatedAt = updatedAt
+            }
             NovaTab(
                 id = UUID.randomUUID().toString(),
                 name = name,
                 langId = NovaLanguage.fromId(lang).id,
                 content = content,
                 savedContent = content,
-                position = idx
+                position = idx,
+                updatedAt = updatedAt
             )
         }
+        return RemoteNotesResult(
+            tabs = tabs,
+            updatedAt = maxUpdatedAt,
+            rawRowCount = arr.size
+        )
+    }
+
+    suspend fun syncNotesWithThreeWayMerge(
+        sheetId: String,
+        localTabs: List<NovaTab>,
+        baseTabs: List<NovaTab>?,
+        localDirty: Boolean,
+        clientId: String,
+        clientSecret: String = "",
+        preloadedRemote: RemoteNotesResult? = null
+    ): NovaSheetSyncResult {
+        val remote = preloadedRemote ?: loadNotesFromSheetWithMeta(sheetId, clientId, clientSecret)
+        val merge = NovaSyncMerger.mergeTabSets(
+            base = baseTabs,
+            local = localTabs,
+            remote = remote.tabs,
+            localDirty = localDirty
+        )
+        if (!merge.shouldPush) {
+            return NovaSheetSyncResult(
+                mergedTabs = merge.mergedTabs,
+                changedLocally = merge.changedLocally,
+                pushed = false,
+                truncated = false,
+                updatedAt = remote.updatedAt,
+                conflictCount = merge.conflictCount,
+                remoteUpdatedCount = merge.remoteUpdatedCount,
+                remoteAddedCount = merge.remoteAddedCount,
+                remoteDeletedCount = merge.remoteDeletedCount
+            )
+        }
+        val push = pushNotesToSheetAndDrive(
+            sheetId = sheetId,
+            tabs = merge.mergedTabs,
+            knownRawRowCount = remote.rawRowCount,
+            clientId = clientId,
+            clientSecret = clientSecret
+        )
+        val finalizedTabs = merge.mergedTabs.mapIndexed { idx, tab ->
+            tab.copy(
+                savedContent = tab.content,
+                position = idx,
+                updatedAt = tab.updatedAt.ifBlank { push.updatedAt }
+            )
+        }
+        return NovaSheetSyncResult(
+            mergedTabs = finalizedTabs,
+            changedLocally = merge.changedLocally,
+            pushed = true,
+            truncated = push.truncated,
+            updatedAt = push.updatedAt,
+            conflictCount = merge.conflictCount,
+            remoteUpdatedCount = merge.remoteUpdatedCount,
+            remoteAddedCount = merge.remoteAddedCount,
+            remoteDeletedCount = merge.remoteDeletedCount,
+            driveMirrorWarning = push.driveMirrorWarning
+        )
     }
 
     suspend fun pushNotesToSheetAndDrive(
         sheetId: String,
         tabs: List<NovaTab>,
+        knownRawRowCount: Int? = null,
         clientId: String,
         clientSecret: String = ""
-    ): Boolean {
-        ensureTab(sheetId, NOTES_TAB, clientId, clientSecret)
+    ): PushNotesResult {
+        val notesTitle = ensureTabIgnoreCase(sheetId, NOTES_TAB, clientId, clientSecret)
+        notesTabTitleCache[sheetId] = notesTitle
+
         var truncated = false
         val now = Instant.now().toString()
         val rows = mutableListOf(listOf("Tab name", "Language", "Content", "Updated"))
@@ -761,20 +895,23 @@ class GoogleDriveSheetsApi(
                 c = c.take(NOTE_CELL_LIMIT)
                 truncated = true
             }
-            rows.add(listOf(t.name.ifBlank { "Untitled" }, t.langId, c, now))
+            rows.add(listOf(t.name.ifBlank { "Untitled" }, t.langId, c, t.updatedAt.ifBlank { now }))
         }
 
-        var oldNotes = rows.size
-        runCatching {
-            val cur = gFetch(
-                "$SHEETS_API$sheetId/values/${enc(a1(NOTES_TAB) + "!A1:D")}",
-                clientIdForRefresh = clientId,
-                clientSecretForRefresh = clientSecret
-            )
-            oldNotes = cur["values"]?.jsonArray?.size ?: rows.size
+        var oldNotes = if (knownRawRowCount != null) knownRawRowCount + 1 else rows.size
+        if (knownRawRowCount == null) {
+            runCatching {
+                val cur = gFetch(
+                    "$SHEETS_API$sheetId/values/${enc(a1(notesTitle) + "!A1:D")}",
+                    clientIdForRefresh = clientId,
+                    clientSecretForRefresh = clientSecret
+                )
+                oldNotes = cur["values"]?.jsonArray?.size ?: rows.size
+            }
         }
+
         gFetch(
-            "$SHEETS_API$sheetId/values/${enc(a1(NOTES_TAB) + "!A1:D${rows.size}")}?valueInputOption=RAW",
+            "$SHEETS_API$sheetId/values/${enc(a1(notesTitle) + "!A1:D${rows.size}")}?valueInputOption=RAW",
             method = "PUT",
             bodyJson = buildValuesPayload(rows),
             clientIdForRefresh = clientId,
@@ -782,7 +919,7 @@ class GoogleDriveSheetsApi(
         )
         if (oldNotes > rows.size) {
             gFetch(
-                "$SHEETS_API$sheetId/values/${enc(a1(NOTES_TAB) + "!A${rows.size + 1}:D$oldNotes")}:clear",
+                "$SHEETS_API$sheetId/values/${enc(a1(notesTitle) + "!A${rows.size + 1}:D$oldNotes")}:clear",
                 method = "POST",
                 bodyJson = "{}",
                 clientIdForRefresh = clientId,
@@ -790,15 +927,30 @@ class GoogleDriveSheetsApi(
             )
         }
 
-        pushNoteFilesToDrive(tabs, clientId, clientSecret)
-        return truncated
+        // Non-blocking Drive file mirroring (matches web Ei): never fails the Sheet sync
+        val driveMirrorWarning = runCatching {
+            pushNoteFilesToDrive(tabs, clientId, clientSecret)
+            null
+        }.getOrElse { err ->
+            if (err is kotlinx.coroutines.CancellationException) throw err
+            err.message ?: "Drive file mirror skipped"
+        }
+        return PushNotesResult(
+            truncated = truncated,
+            updatedAt = now,
+            driveMirrorWarning = driveMirrorWarning
+        )
     }
 
     private suspend fun ensureNotesFolder(clientId: String, clientSecret: String = ""): String {
+        cachedNotesFolderId?.let { return it }
         val q = enc("name='$NOTES_FOLDER' and mimeType='application/vnd.google-apps.folder' and trashed=false")
         val r = gFetch("$DRIVE_FILES?q=$q&fields=files(id)", clientIdForRefresh = clientId, clientSecretForRefresh = clientSecret)
         val existing = r["files"]?.jsonArray?.firstOrNull()?.jsonObject?.get("id")?.jsonPrimitive?.content
-        if (!existing.isNullOrBlank()) return existing
+        if (!existing.isNullOrBlank()) {
+            cachedNotesFolderId = existing
+            return existing
+        }
 
         val payload = buildJsonObject {
             put("name", NOTES_FOLDER)
@@ -811,8 +963,10 @@ class GoogleDriveSheetsApi(
             clientIdForRefresh = clientId,
             clientSecretForRefresh = clientSecret
         )
-        return created["id"]?.jsonPrimitive?.content
+        val id = created["id"]?.jsonPrimitive?.content
             ?: throw GoogleApiException("Failed to create NovaPad Notes folder")
+        cachedNotesFolderId = id
+        return id
     }
 
     private suspend fun pushNoteFilesToDrive(tabs: List<NovaTab>, clientId: String, clientSecret: String = "") = withContext(Dispatchers.IO) {
@@ -836,10 +990,15 @@ class GoogleDriveSheetsApi(
             }
             usedNames.add(fileName)
 
-            val escapedName = fileName.replace("'", "\\'")
-            val q = enc("name='$escapedName' and '$folderId' in parents and trashed=false")
-            val search = gFetch("$DRIVE_FILES?q=$q&fields=files(id)", clientIdForRefresh = clientId, clientSecretForRefresh = clientSecret)
-            val existingId = search["files"]?.jsonArray?.firstOrNull()?.jsonObject?.get("id")?.jsonPrimitive?.content
+            // Skip Drive upload if this file's content hasn't changed since last mirror
+            if (driveMirroredContentCache[fileName] == t.content) continue
+
+            val existingId = driveFileIdCache[fileName] ?: run {
+                val escapedName = fileName.replace("'", "\\'")
+                val q = enc("name='$escapedName' and '$folderId' in parents and trashed=false")
+                val search = gFetch("$DRIVE_FILES?q=$q&fields=files(id)", clientIdForRefresh = clientId, clientSecretForRefresh = clientSecret)
+                search["files"]?.jsonArray?.firstOrNull()?.jsonObject?.get("id")?.jsonPrimitive?.content
+            }
 
             if (!existingId.isNullOrBlank()) {
                 val req = Request.Builder()
@@ -847,7 +1006,12 @@ class GoogleDriveSheetsApi(
                     .header("Authorization", "Bearer $tok")
                     .patch(t.content.toRequestBody("text/plain; charset=UTF-8".toMediaType()))
                     .build()
-                httpClient.newCall(req).execute().close()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        driveFileIdCache[fileName] = existingId
+                        driveMirroredContentCache[fileName] = t.content
+                    }
+                }
             } else {
                 val metaJson = buildJsonObject {
                     put("name", fileName)
@@ -863,9 +1027,48 @@ class GoogleDriveSheetsApi(
                     .header("Authorization", "Bearer $tok")
                     .post(multipart)
                     .build()
-                httpClient.newCall(req).execute().close()
+                httpClient.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (resp.isSuccessful) {
+                        runCatching {
+                            json.parseToJsonElement(raw).jsonObject["id"]?.jsonPrimitive?.content
+                        }.getOrNull()?.let { createdId ->
+                            driveFileIdCache[fileName] = createdId
+                        }
+                        driveMirroredContentCache[fileName] = t.content
+                    }
+                }
             }
         }
+    }
+
+    private suspend fun findTabTitleIgnoreCase(
+        sheetId: String,
+        targetTitle: String,
+        clientId: String,
+        clientSecret: String = ""
+    ): String? {
+        val meta = gFetch(
+            "$SHEETS_API$sheetId?fields=sheets.properties",
+            clientIdForRefresh = clientId,
+            clientSecretForRefresh = clientSecret
+        )
+        return meta["sheets"]?.jsonArray?.firstOrNull {
+            it.jsonObject["properties"]?.jsonObject?.get("title")?.jsonPrimitive?.content
+                ?.trim()?.equals(targetTitle.trim(), ignoreCase = true) == true
+        }?.jsonObject?.get("properties")?.jsonObject?.get("title")?.jsonPrimitive?.content
+    }
+
+    private suspend fun ensureTabIgnoreCase(
+        sheetId: String,
+        title: String,
+        clientId: String,
+        clientSecret: String = ""
+    ): String {
+        val existingTitle = findTabTitleIgnoreCase(sheetId, title, clientId, clientSecret)
+        if (!existingTitle.isNullOrBlank()) return existingTitle
+        ensureTab(sheetId, title, clientId, clientSecret)
+        return title
     }
 
     private suspend fun ensureTab(sheetId: String, title: String, clientId: String, clientSecret: String = ""): Int {
@@ -875,7 +1078,8 @@ class GoogleDriveSheetsApi(
             clientSecretForRefresh = clientSecret
         )
         val existing = meta["sheets"]?.jsonArray?.firstOrNull {
-            it.jsonObject["properties"]?.jsonObject?.get("title")?.jsonPrimitive?.content == title
+            it.jsonObject["properties"]?.jsonObject?.get("title")?.jsonPrimitive?.content
+                ?.trim()?.equals(title.trim(), ignoreCase = true) == true
         }?.jsonObject?.get("properties")?.jsonObject?.get("sheetId")?.jsonPrimitive?.intOrNull
         if (existing != null) return existing
 

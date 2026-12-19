@@ -28,9 +28,7 @@
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data
-                    android:scheme="com.aistudio.tasktracker.nvpdtx"
-                    android:pathPrefix="/oauth2redirect" />
+                <data android:scheme="com.aistudio.tasktracker.nvpdtx" />
             </intent-filter>
             <!-- Also handles double-slash URI: com.aistudio.tasktracker.nvpdtx://oauth2redirect -->
             <intent-filter>

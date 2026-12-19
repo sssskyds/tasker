@@ -1,3 +1,5 @@
+import java.util.Base64
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
@@ -13,18 +15,26 @@ android {
         applicationId = "com.aistudio.tasktracker.nvpdtx"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.3.0"
+        versionCode = 4
+        versionName = "2.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     signingConfigs {
         create("debugConfig") {
-            storeFile = file("${rootDir}/debug.keystore")
+            val ksFile = file("${rootDir}/debug.keystore")
+            val ksBase64 = file("${rootDir}/debug.keystore.base64")
+            if (!ksFile.exists() && ksBase64.exists()) {
+                ksFile.writeBytes(Base64.getMimeDecoder().decode(ksBase64.readText()))
+            }
+            storeFile = ksFile
             storePassword = "android"
             keyAlias = "androiddebugkey"
             keyPassword = "android"
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
         }
     }
 
@@ -74,6 +84,7 @@ dependencies {
     implementation(libs.androidx.datastore.preferences)
     implementation(libs.okhttp)
     implementation(libs.androidx.browser)
+    implementation(libs.play.services.auth)
 
     testImplementation(libs.junit)
     debugImplementation(libs.androidx.compose.ui.tooling)

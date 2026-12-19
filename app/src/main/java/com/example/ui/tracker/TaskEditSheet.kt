@@ -62,9 +62,20 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import com.example.model.ChoiceLists
+import com.example.model.TaskCreateDraft
+import com.example.model.TaskDateUtils
 import com.example.model.TaskItem
 import com.example.ui.theme.JetBrainsMonoFamily
+import com.example.ui.theme.LocalGlassTokens
 import com.example.ui.theme.StatusBlueTextDark
 import com.example.ui.theme.StatusBlueTextLight
 import com.example.util.RichTextMarkdown
@@ -79,25 +90,66 @@ fun TaskEditBottomSheet(
     choiceLists: ChoiceLists,
     darkTheme: Boolean,
     isDriveConnected: Boolean,
+    isCreateMode: Boolean = false,
+    autoSaveDrafts: Boolean = true,
+    restoredFromDraft: Boolean = false,
+    onDraftChange: ((TaskCreateDraft?) -> Unit)? = null,
+    onDiscardDraft: (() -> Unit)? = null,
     onDismiss: () -> Unit,
     onSave: (TaskItem) -> Unit,
     onAttachFile: (taskId: String, fileName: String, mimeType: String, bytes: ByteArray, onUploaded: (String) -> Unit) -> Unit
 ) {
     val context = LocalContext.current
+    val tokens = LocalGlassTokens.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-    var date by remember(task.id) { mutableStateOf(task.date) }
-    var status by remember(task.id) { mutableStateOf(task.status) }
+    var date by remember(task.id) { mutableStateOf(task.date.ifBlank { TaskDateUtils.todayIso() }) }
+    var status by remember(task.id) {
+        mutableStateOf(
+            task.status.ifBlank {
+                if ("Planned" in choiceLists.statuses) "Planned" else choiceLists.statuses.firstOrNull().orEmpty()
+            }
+        )
+    }
     var customer by remember(task.id) { mutableStateOf(task.customer) }
     var project by remember(task.id) { mutableStateOf(task.project) }
     var ic by remember(task.id) { mutableStateOf(task.ic) }
-    var priority by remember(task.id) { mutableStateOf(task.priority) }
+    var priority by remember(task.id) {
+        mutableStateOf(
+            task.priority.ifBlank {
+                if ("Medium" in choiceLists.priorities) "Medium" else choiceLists.priorities.firstOrNull().orEmpty()
+            }
+        )
+    }
     var followUp by remember(task.id) { mutableStateOf(task.followUp) }
     var descField by remember(task.id) {
         mutableStateOf(TextFieldValue(task.description, TextRange(task.description.length)))
     }
     var delivField by remember(task.id) {
         mutableStateOf(TextFieldValue(task.deliverables, TextRange(task.deliverables.length)))
+    }
+    var wasRestoredBannerVisible by remember(task.id) { mutableStateOf(isCreateMode && restoredFromDraft) }
+
+    val currentDraft = TaskCreateDraft(
+        date = date,
+        status = status,
+        customer = customer,
+        project = project,
+        ic = ic,
+        description = descField.text,
+        deliverables = delivField.text,
+        priority = priority,
+        followUp = followUp
+    )
+    val hasDraftContent = currentDraft.hasContent()
+
+    // Auto-save create draft persistently whenever any field changes
+    LaunchedEffect(
+        isCreateMode, autoSaveDrafts, date, status, customer, project, ic, priority, followUp, descField.text, delivField.text
+    ) {
+        if (isCreateMode && autoSaveDrafts) {
+            onDraftChange?.invoke(if (hasDraftContent) currentDraft else null)
+        }
     }
 
     var datePickerTarget by remember { mutableStateOf<String?>(null) }
@@ -156,7 +208,10 @@ fun TaskEditBottomSheet(
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        sheetState = sheetState
+        sheetState = sheetState,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        containerColor = tokens.surfaceStrongBg,
+        contentColor = MaterialTheme.colorScheme.onSurface
     ) {
         Column(
             modifier = Modifier
@@ -171,31 +226,102 @@ fun TaskEditBottomSheet(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text(
-                    text = "Edit Task",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                Button(
-                    onClick = {
-                        onSave(
-                            task.copy(
-                                date = date,
-                                status = status,
-                                customer = customer,
-                                project = project,
-                                ic = ic,
-                                description = descField.text,
-                                deliverables = delivField.text,
-                                priority = priority,
-                                followUp = followUp
-                            )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (isCreateMode) "New Task" else "Edit Task",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (isCreateMode && autoSaveDrafts) {
+                        Text(
+                            text = if (hasDraftContent) "Draft auto-saved on device" else "Typing auto-saves as a draft if you close",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
-                        onDismiss()
-                    },
-                    modifier = Modifier.testTag("save_task_edit_button")
+                    }
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text("Apply")
+                    if (isCreateMode && autoSaveDrafts && hasDraftContent) {
+                        OutlinedButton(
+                            onClick = onDismiss,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text("Save Draft", maxLines = 1, softWrap = false)
+                        }
+                    }
+                    Button(
+                        onClick = {
+                            onSave(
+                                task.copy(
+                                    date = date,
+                                    status = status,
+                                    customer = customer,
+                                    project = project,
+                                    ic = ic,
+                                    description = descField.text,
+                                    deliverables = delivField.text,
+                                    priority = priority,
+                                    followUp = followUp
+                                )
+                            )
+                            onDismiss()
+                        },
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                        modifier = Modifier.testTag("save_task_edit_button")
+                    ) {
+                        Text(if (isCreateMode) "Add Task" else "Apply", maxLines = 1, softWrap = false)
+                    }
+                }
+            }
+
+            if (isCreateMode && (wasRestoredBannerVisible || (autoSaveDrafts && hasDraftContent))) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = tokens.accentSoft,
+                    border = BorderStroke(1.dp, tokens.accent.copy(alpha = 0.28f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            Icons.Outlined.AutoAwesome,
+                            contentDescription = null,
+                            tint = tokens.accentSoftText,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = if (wasRestoredBannerVisible) "Draft restored — pick up where you left off" else "Draft auto-saved",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = tokens.accentSoftText,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            onClick = {
+                                onDiscardDraft?.invoke()
+                                wasRestoredBannerVisible = false
+                                onDismiss()
+                            },
+                            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            modifier = Modifier.testTag("discard_task_draft_btn")
+                        ) {
+                            Icon(Icons.Outlined.DeleteOutline, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(3.dp))
+                            Text("Discard Draft", style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
+                        }
+                    }
                 }
             }
 

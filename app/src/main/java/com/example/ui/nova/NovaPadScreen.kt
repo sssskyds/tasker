@@ -10,10 +10,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -45,6 +47,7 @@ import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.VerticalSplit
 import androidx.compose.material.icons.outlined.Visibility
@@ -55,6 +58,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -69,6 +73,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -89,7 +94,10 @@ import androidx.core.content.FileProvider
 import com.example.model.NovaFont
 import com.example.model.NovaLanguage
 import com.example.model.NovaTheme
+import com.example.ui.theme.GlassPebbleCapsule
+import com.example.ui.theme.GlassSurfaceCard
 import com.example.ui.theme.JetBrainsMonoFamily
+import com.example.ui.theme.LocalGlassTokens
 import com.example.ui.theme.NovaDarkPalette
 import com.example.ui.theme.NovaLightPalette
 import com.example.ui.theme.NovaNordPalette
@@ -102,6 +110,7 @@ import com.example.viewmodel.MainViewModel
 import java.io.File
 import kotlin.math.max
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun NovaPadScreen(
     state: MainUiState,
@@ -112,7 +121,8 @@ fun NovaPadScreen(
     val context = LocalContext.current
     @Suppress("DEPRECATION")
     val clipboard = LocalClipboardManager.current
-    val sysDark = isSystemInDarkTheme()
+    val glassTokens = LocalGlassTokens.current
+    val sysDark = glassTokens.isDark
 
     val palette = remember(state.novaSettings.theme, sysDark) {
         when (state.novaSettings.theme) {
@@ -123,6 +133,13 @@ fun NovaPadScreen(
             NovaTheme.NORD -> NovaNordPalette
         }
     }
+    val usesCustomEditorPaper = state.novaSettings.theme == NovaTheme.SEPIA ||
+        state.novaSettings.theme == NovaTheme.NORD ||
+        (state.novaSettings.theme == NovaTheme.DARK && !sysDark) ||
+        (state.novaSettings.theme == NovaTheme.LIGHT && sysDark)
+    val chromeText = if (usesCustomEditorPaper) palette.text else MaterialTheme.colorScheme.onSurface
+    val chromeMuted = if (usesCustomEditorPaper) palette.muted else MaterialTheme.colorScheme.onSurfaceVariant
+    val chromeAccent = if (usesCustomEditorPaper) palette.accent else glassTokens.accent
 
     val activeTab = state.activeNovaTab
     val content = activeTab?.content.orEmpty()
@@ -246,6 +263,7 @@ fun NovaPadScreen(
                 saveAsLauncher.launch(suggested)
             },
             NovaCommandItem("exportHtml", "Export as HTML", "File") { exportHtml() },
+            NovaCommandItem("syncSheet", "Sync with Google Sheet", "File") { viewModel.syncNovaManually() },
             NovaCommandItem("copyAll", "Copy all", "File") {
                 clipboard.setText(AnnotatedString(tfv.text))
                 onShowMessage("Copied to clipboard")
@@ -351,137 +369,197 @@ fun NovaPadScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(palette.bg)
+            .background(if (state.novaZenMode) palette.bg else Color.Transparent)
     ) {
-        Column(modifier = Modifier.fillMaxSize()) {
-            // 1. NovaPad Toolbar (hidden in Zen Mode)
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .then(
+                    if (state.novaZenMode) Modifier
+                    else Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                ),
+            verticalArrangement = Arrangement.spacedBy(if (state.novaZenMode) 0.dp else 8.dp)
+        ) {
+            // 1. Pixel Glassy Pebble Toolbar (hidden in Zen Mode)
             if (!state.novaZenMode) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(palette.surface)
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                GlassPebbleCapsule(
+                    strong = false,
+                    overrideColor = if (usesCustomEditorPaper) palette.surface.copy(alpha = 0.92f) else null,
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    // Menus: File, Edit, Tools, View
-                    NovaMenuButton("File", Icons.Outlined.Description, palette, openMenu == "file", {
-                        openMenu = if (openMenu == "file") null else "file"
-                    }) {
-                        commands.filter { it.category == "File" }.forEach { cmd ->
-                            DropdownMenuItem(text = { Text(cmd.title) }, onClick = { openMenu = null; cmd.onRun() })
-                        }
-                    }
-                    NovaMenuButton("Edit", Icons.Outlined.Edit, palette, openMenu == "edit", {
-                        openMenu = if (openMenu == "edit") null else "edit"
-                    }) {
-                        commands.filter { it.category == "Edit" || it.category == "Lines" }.forEach { cmd ->
-                            DropdownMenuItem(text = { Text(cmd.title) }, onClick = { openMenu = null; cmd.onRun() })
-                        }
-                    }
-                    NovaMenuButton("Tools", Icons.Outlined.Build, palette, openMenu == "tools", {
-                        openMenu = if (openMenu == "tools") null else "tools"
-                    }) {
-                        commands.filter { it.category in setOf("Case", "Convert", "Insert") }.forEach { cmd ->
-                            DropdownMenuItem(text = { Text(cmd.title) }, onClick = { openMenu = null; cmd.onRun() })
-                        }
-                    }
-                    NovaMenuButton("View", Icons.Outlined.Visibility, palette, openMenu == "view", {
-                        openMenu = if (openMenu == "view") null else "view"
-                    }) {
-                        commands.filter { it.category == "View" }.forEach { cmd ->
-                            DropdownMenuItem(text = { Text(cmd.title) }, onClick = { openMenu = null; cmd.onRun() })
-                        }
-                    }
-
-                    IconButton(onClick = { viewModel.undoNova() }, enabled = state.novaCanUndo) {
-                        Icon(Icons.AutoMirrored.Outlined.Undo, contentDescription = "Undo", tint = palette.text)
-                    }
-                    IconButton(onClick = { viewModel.redoNova() }, enabled = state.novaCanRedo) {
-                        Icon(Icons.AutoMirrored.Outlined.Redo, contentDescription = "Redo", tint = palette.text)
-                    }
-                    IconButton(onClick = {
-                        if (state.novaFind.isOpen) viewModel.closeNovaFind() else viewModel.openNovaFind()
-                    }) {
-                        Icon(
-                            Icons.Outlined.Search,
-                            contentDescription = "Find & replace",
-                            tint = if (state.novaFind.isOpen) palette.accent else palette.text
-                        )
-                    }
-                    IconButton(onClick = { viewModel.toggleNovaPreview() }) {
-                        Icon(
-                            Icons.Outlined.VerticalSplit,
-                            contentDescription = "Markdown preview",
-                            tint = if (state.novaPreviewOpen) palette.accent else palette.text
-                        )
-                    }
-                    IconButton(onClick = { viewModel.toggleNovaZenMode() }) {
-                        Icon(Icons.Outlined.Fullscreen, contentDescription = "Zen mode", tint = palette.text)
-                    }
-                    IconButton(onClick = { showPalette = true }) {
-                        Icon(Icons.Outlined.Terminal, contentDescription = "Command palette", tint = palette.text)
-                    }
-                    IconButton(onClick = { viewModel.cycleNovaTheme(sysDark) }) {
-                        Icon(Icons.Outlined.DarkMode, contentDescription = "Switch NovaPad theme", tint = palette.text)
-                    }
-                    IconButton(onClick = {
-                        val (a, b) = selectionRange()
-                        val body = tfv.text.substring(a, b).ifBlank { tfv.text }
-                        val title = activeTab?.name ?: "NovaPad Note"
-                        viewModel.createTaskFromNovaNote(title, body)
-                    }) {
-                        Icon(Icons.Outlined.AddTask, contentDescription = "Create task from note", tint = palette.accentText)
-                    }
-                    IconButton(onClick = { showSettings = true }) {
-                        Icon(Icons.Outlined.Settings, contentDescription = "NovaPad settings", tint = palette.text)
-                    }
-
-                    // Auto-save pill
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = if (state.novaSaving) palette.orangeSoft else palette.greenSoft
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        NovaMenuButton("File", Icons.Outlined.Description, chromeMuted, openMenu == "file", {
+                            openMenu = if (openMenu == "file") null else "file"
+                        }) {
+                            commands.filter { it.category == "File" }.forEach { cmd ->
+                                DropdownMenuItem(text = { Text(cmd.title) }, onClick = { openMenu = null; cmd.onRun() })
+                            }
+                        }
+                        NovaMenuButton("Edit", Icons.Outlined.Edit, chromeMuted, openMenu == "edit", {
+                            openMenu = if (openMenu == "edit") null else "edit"
+                        }) {
+                            commands.filter { it.category == "Edit" || it.category == "Lines" }.forEach { cmd ->
+                                DropdownMenuItem(text = { Text(cmd.title) }, onClick = { openMenu = null; cmd.onRun() })
+                            }
+                        }
+                        NovaMenuButton("Tools", Icons.Outlined.Build, chromeMuted, openMenu == "tools", {
+                            openMenu = if (openMenu == "tools") null else "tools"
+                        }) {
+                            commands.filter { it.category in setOf("Case", "Convert", "Insert") }.forEach { cmd ->
+                                DropdownMenuItem(text = { Text(cmd.title) }, onClick = { openMenu = null; cmd.onRun() })
+                            }
+                        }
+                        NovaMenuButton("View", Icons.Outlined.Visibility, chromeMuted, openMenu == "view", {
+                            openMenu = if (openMenu == "view") null else "view"
+                        }) {
+                            commands.filter { it.category == "View" }.forEach { cmd ->
+                                DropdownMenuItem(text = { Text(cmd.title) }, onClick = { openMenu = null; cmd.onRun() })
+                            }
+                        }
+
+                        IconButton(onClick = { viewModel.undoNova() }, enabled = state.novaCanUndo, modifier = Modifier.size(34.dp)) {
+                            Icon(Icons.AutoMirrored.Outlined.Undo, contentDescription = "Undo", tint = chromeText, modifier = Modifier.size(18.dp))
+                        }
+                        IconButton(onClick = { viewModel.redoNova() }, enabled = state.novaCanRedo, modifier = Modifier.size(34.dp)) {
+                            Icon(Icons.AutoMirrored.Outlined.Redo, contentDescription = "Redo", tint = chromeText, modifier = Modifier.size(18.dp))
+                        }
+                        IconButton(
+                            onClick = {
+                                if (state.novaFind.isOpen) viewModel.closeNovaFind() else viewModel.openNovaFind()
+                            },
+                            modifier = Modifier.size(34.dp)
                         ) {
+                            Icon(
+                                Icons.Outlined.Search,
+                                contentDescription = "Find & replace",
+                                tint = if (state.novaFind.isOpen) chromeAccent else chromeText,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        IconButton(onClick = { viewModel.toggleNovaPreview() }, modifier = Modifier.size(34.dp)) {
+                            Icon(
+                                Icons.Outlined.VerticalSplit,
+                                contentDescription = "Markdown preview",
+                                tint = if (state.novaPreviewOpen) chromeAccent else chromeText,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        IconButton(onClick = { viewModel.toggleNovaZenMode() }, modifier = Modifier.size(34.dp)) {
+                            Icon(Icons.Outlined.Fullscreen, contentDescription = "Zen mode", tint = chromeText, modifier = Modifier.size(18.dp))
+                        }
+                        IconButton(onClick = { showPalette = true }, modifier = Modifier.size(34.dp)) {
+                            Icon(Icons.Outlined.Terminal, contentDescription = "Command palette", tint = chromeText, modifier = Modifier.size(18.dp))
+                        }
+                        IconButton(onClick = { viewModel.cycleNovaTheme(sysDark) }, modifier = Modifier.size(34.dp)) {
+                            Icon(Icons.Outlined.DarkMode, contentDescription = "Switch NovaPad theme", tint = chromeText, modifier = Modifier.size(18.dp))
+                        }
+                        IconButton(
+                            onClick = {
+                                val (a, b) = selectionRange()
+                                val body = tfv.text.substring(a, b).ifBlank { tfv.text }
+                                val title = activeTab?.name ?: "NovaPad Note"
+                                viewModel.createTaskFromNovaNote(title, body)
+                            },
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(Icons.Outlined.AddTask, contentDescription = "Create task from note", tint = chromeAccent, modifier = Modifier.size(18.dp))
+                        }
+                        IconButton(onClick = { showSettings = true }, modifier = Modifier.size(34.dp)) {
+                            Icon(Icons.Outlined.Settings, contentDescription = "NovaPad settings", tint = chromeText, modifier = Modifier.size(18.dp))
+                        }
+
+                        if (state.drive.isSignedIn && state.drive.sheetId.isNotBlank()) {
                             Box(
                                 modifier = Modifier
-                                    .size(7.dp)
-                                    .clip(CircleShape)
-                                    .background(if (state.novaSaving) palette.orange else palette.green)
-                            )
-                            Text(
-                                text = state.novaSaveLabel,
-                                color = if (state.novaSaving) palette.orange else palette.green,
-                                fontSize = 11.sp,
-                                maxLines = 1
-                            )
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(if (usesCustomEditorPaper) palette.raised else glassTokens.accentSoft)
+                                    .border(
+                                        0.75.dp,
+                                        if (usesCustomEditorPaper) palette.border else glassTokens.accent.copy(alpha = 0.28f),
+                                        RoundedCornerShape(999.dp)
+                                    )
+                                    .clickable(enabled = !state.novaSaving) { viewModel.syncNovaManually() }
+                                    .padding(horizontal = 9.dp, vertical = 4.dp)
+                                    .testTag("nova_manual_sync_btn")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Outlined.Sync,
+                                        contentDescription = "Sync with Google Sheet",
+                                        tint = chromeAccent,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Text(
+                                        text = "Sync",
+                                        color = if (usesCustomEditorPaper) palette.text else glassTokens.accentSoftText,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                        }
+
+                        // Auto-save pill
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(if (state.novaSaving) palette.orangeSoft else palette.greenSoft)
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.5.dp)
+                                        .clip(CircleShape)
+                                        .background(if (state.novaSaving) palette.orange else palette.green)
+                                )
+                                Text(
+                                    text = state.novaSaveLabel,
+                                    color = if (state.novaSaving) palette.orange else palette.green,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1
+                                )
+                            }
                         }
                     }
                 }
-                HorizontalDivider(color = palette.border)
 
-                // 2. Tab Bar
+                // 2. Floating Glassy Pebble Tab Strip
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(palette.surface)
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                        .horizontalScroll(rememberScrollState()),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     state.novaTabs.forEachIndexed { idx, tab ->
                         val isActive = idx == state.activeNovaIndex
                         Box {
-                            Surface(
-                                shape = RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp),
-                                color = if (isActive) palette.bg else palette.surface2.copy(alpha = 0.6f),
-                                border = if (isActive) androidx.compose.foundation.BorderStroke(1.dp, palette.border) else null,
+                            GlassPebbleCapsule(
+                                selected = isActive,
+                                strong = isActive,
+                                overrideColor = when {
+                                    usesCustomEditorPaper && isActive -> palette.surface.copy(alpha = 0.96f)
+                                    usesCustomEditorPaper -> palette.surface2.copy(alpha = 0.8f)
+                                    isActive -> glassTokens.accentSoft
+                                    else -> glassTokens.controlBg
+                                },
                                 modifier = Modifier
                                     .testTag("nova_tab_$idx")
                                     .clickable {
@@ -489,7 +567,7 @@ fun NovaPadScreen(
                                     }
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                                    modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
@@ -498,13 +576,18 @@ fun NovaPadScreen(
                                             modifier = Modifier
                                                 .size(6.dp)
                                                 .clip(CircleShape)
-                                                .background(palette.accent)
+                                                .background(chromeAccent)
                                         )
                                     }
                                     Text(
                                         text = tab.name,
-                                        color = if (isActive) palette.text else palette.muted,
+                                        color = if (isActive) {
+                                            if (usesCustomEditorPaper) palette.text else glassTokens.accentSoftText
+                                        } else {
+                                            chromeMuted
+                                        },
                                         fontSize = 12.5.sp,
+                                        fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
@@ -516,12 +599,12 @@ fun NovaPadScreen(
                                                 viewModel.closeNovaTab(idx)
                                             }
                                         },
-                                        modifier = Modifier.size(22.dp)
+                                        modifier = Modifier.size(20.dp)
                                     ) {
                                         Icon(
                                             Icons.Outlined.Close,
                                             contentDescription = "Close tab",
-                                            tint = palette.faint,
+                                            tint = chromeMuted,
                                             modifier = Modifier.size(13.dp)
                                         )
                                     }
@@ -561,178 +644,232 @@ fun NovaPadScreen(
                         }
                     }
 
-                    IconButton(
-                        onClick = { viewModel.newNovaTab() },
+                    GlassPebbleCapsule(
+                        overrideColor = if (usesCustomEditorPaper) palette.surface.copy(alpha = 0.85f) else glassTokens.controlBg,
                         modifier = Modifier
-                            .size(34.dp)
+                            .size(32.dp)
                             .testTag("nova_new_tab_button")
                     ) {
-                        Icon(Icons.Outlined.Add, contentDescription = "New tab", tint = palette.muted)
+                        IconButton(
+                            onClick = { viewModel.newNovaTab() },
+                            modifier = Modifier.fillMaxSize()
+                        ) {
+                            Icon(Icons.Outlined.Add, contentDescription = "New tab", tint = chromeMuted, modifier = Modifier.size(17.dp))
+                        }
                     }
                 }
-                HorizontalDivider(color = palette.border)
             }
 
-            // 3. Find & Replace Bar
+            // 3. Find & Replace Bar (adaptive Glassy Pebble card)
             AnimatedVisibility(visible = state.novaFind.isOpen && !state.novaZenMode) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(palette.surface)
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                GlassSurfaceCard(
+                    overrideColor = if (usesCustomEditorPaper) palette.surface.copy(alpha = 0.94f) else null,
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        OutlinedTextField(
-                            value = state.novaFind.query,
-                            onValueChange = { viewModel.updateNovaFindQuery(it) },
-                            placeholder = { Text("Find…") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
-                        )
-                        FindOptChip("Aa", state.novaFind.matchCase, palette) { viewModel.toggleNovaFindCase() }
-                        FindOptChip("W", state.novaFind.wholeWord, palette) { viewModel.toggleNovaFindWord() }
-                        FindOptChip(".*", state.novaFind.useRegex, palette) { viewModel.toggleNovaFindRegex() }
-                        IconButton(onClick = { viewModel.navigateNovaFind(-1) }) {
-                            Icon(Icons.Outlined.KeyboardArrowUp, contentDescription = "Previous match", tint = palette.text)
-                        }
-                        IconButton(onClick = { viewModel.navigateNovaFind(1) }) {
-                            Icon(Icons.Outlined.KeyboardArrowDown, contentDescription = "Next match", tint = palette.text)
-                        }
-                        IconButton(onClick = { viewModel.closeNovaFind() }) {
-                            Icon(Icons.Outlined.Close, contentDescription = "Close find", tint = palette.text)
-                        }
-                    }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        OutlinedTextField(
-                            value = state.novaFind.replacement,
-                            onValueChange = { viewModel.updateNovaReplaceText(it) },
-                            placeholder = { Text("Replace with…") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text(
-                            text = if (state.novaFind.matches.isEmpty()) "0" else "${state.novaFind.activeIndex + 1}/${state.novaFind.matches.size}",
-                            color = palette.muted,
-                            fontSize = 12.sp
-                        )
-                        OutlinedButton(onClick = { viewModel.replaceCurrentMatch() }) { Text("Replace") }
-                        OutlinedButton(onClick = { viewModel.replaceAllMatches() }) { Text("All") }
-                    }
-                    HorizontalDivider(color = palette.border)
-                }
-            }
-
-            // 4. Main Editor + Markdown Preview Area
-            Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                val showEditor = !state.novaPreviewOpen || isExpandedScreen
-                if (showEditor) {
-                    NovaEditorPane(
-                        tfv = tfv,
-                        onValueChange = { next ->
-                            val pastedLarge = next.text.length - tfv.text.length > 25
-                            tfv = next
-                            viewModel.updateNovaContent(next.text)
-                            if (pastedLarge && activeTab?.language == NovaLanguage.TEXT) {
-                                val detected = NovaEngine.detectLanguageFromPaste(next.text)
-                                if (detected != null) {
-                                    viewModel.setNovaLanguage(detected)
-                                    onShowMessage("Code detected — switched to ${detected.displayName}")
-                                }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = state.novaFind.query,
+                                onValueChange = { viewModel.updateNovaFindQuery(it) },
+                                placeholder = { Text("Find…", maxLines = 1, softWrap = false) },
+                                singleLine = true,
+                                shape = RoundedCornerShape(16.dp),
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(onClick = { viewModel.navigateNovaFind(-1) }, modifier = Modifier.size(34.dp)) {
+                                Icon(Icons.Outlined.KeyboardArrowUp, contentDescription = "Previous match", tint = chromeText)
                             }
-                        },
-                        language = activeTab?.language ?: NovaLanguage.TEXT,
-                        palette = palette,
-                        font = state.novaSettings.font,
-                        fontSizeSp = state.novaSettings.fontSizeSp,
-                        lineHeightMultiplier = state.novaSettings.lineHeightMultiplier,
-                        showLineNumbers = state.novaSettings.showLineNumbers && !state.novaZenMode,
-                        wordWrap = state.novaSettings.wordWrap,
-                        matches = state.novaFind.matches,
-                        activeMatchIndex = state.novaFind.activeIndex,
-                        modifier = Modifier.weight(1f).fillMaxHeight()
-                    )
-                }
-
-                if (state.novaPreviewOpen) {
-                    if (isExpandedScreen) {
-                        Box(
-                            modifier = Modifier
-                                .width(1.dp)
-                                .fillMaxHeight()
-                                .background(palette.border)
-                        )
+                            IconButton(onClick = { viewModel.navigateNovaFind(1) }, modifier = Modifier.size(34.dp)) {
+                                Icon(Icons.Outlined.KeyboardArrowDown, contentDescription = "Next match", tint = chromeText)
+                            }
+                            IconButton(onClick = { viewModel.closeNovaFind() }, modifier = Modifier.size(34.dp)) {
+                                Icon(Icons.Outlined.Close, contentDescription = "Close find", tint = chromeText)
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = state.novaFind.replacement,
+                                onValueChange = { viewModel.updateNovaReplaceText(it) },
+                                placeholder = { Text("Replace…", maxLines = 1, softWrap = false) },
+                                singleLine = true,
+                                shape = RoundedCornerShape(16.dp),
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = if (state.novaFind.matches.isEmpty()) "0" else "${state.novaFind.activeIndex + 1}/${state.novaFind.matches.size}",
+                                color = chromeMuted,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            FindOptChip("Aa", state.novaFind.matchCase, palette) { viewModel.toggleNovaFindCase() }
+                            FindOptChip("W", state.novaFind.wholeWord, palette) { viewModel.toggleNovaFindWord() }
+                            FindOptChip(".*", state.novaFind.useRegex, palette) { viewModel.toggleNovaFindRegex() }
+                            OutlinedButton(
+                                onClick = { viewModel.replaceCurrentMatch() },
+                                shape = RoundedCornerShape(999.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.height(32.dp)
+                            ) { Text("Replace", fontSize = 12.sp, maxLines = 1, softWrap = false) }
+                            OutlinedButton(
+                                onClick = { viewModel.replaceAllMatches() },
+                                shape = RoundedCornerShape(999.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.height(32.dp)
+                            ) { Text("All", fontSize = 12.sp, maxLines = 1, softWrap = false) }
+                        }
                     }
-                    NovaMarkdownPreview(
-                        source = tfv.text,
-                        palette = palette,
-                        modifier = Modifier.weight(1f).fillMaxHeight()
-                    )
                 }
             }
 
-            // 5. Status Bar (hidden in Zen mode)
+            // 4. Main Editor + Markdown Preview Area (framed in Pixel Glassy Pebble Card)
+            val editorContent: @Composable () -> Unit = {
+                Row(modifier = Modifier.fillMaxSize()) {
+                    val showEditor = !state.novaPreviewOpen || isExpandedScreen
+                    if (showEditor) {
+                        NovaEditorPane(
+                            tfv = tfv,
+                            onValueChange = { next ->
+                                val pastedLarge = next.text.length - tfv.text.length > 25
+                                tfv = next
+                                viewModel.updateNovaContent(next.text)
+                                if (pastedLarge && activeTab?.language == NovaLanguage.TEXT) {
+                                    val detected = NovaEngine.detectLanguageFromPaste(next.text)
+                                    if (detected != null) {
+                                        viewModel.setNovaLanguage(detected)
+                                        onShowMessage("Code detected — switched to ${detected.displayName}")
+                                    }
+                                }
+                            },
+                            language = activeTab?.language ?: NovaLanguage.TEXT,
+                            palette = palette,
+                            editorBg = if (state.novaZenMode) palette.bg else Color.Transparent,
+                            font = state.novaSettings.font,
+                            fontSizeSp = state.novaSettings.fontSizeSp,
+                            lineHeightMultiplier = state.novaSettings.lineHeightMultiplier,
+                            showLineNumbers = state.novaSettings.showLineNumbers && !state.novaZenMode,
+                            wordWrap = state.novaSettings.wordWrap,
+                            matches = state.novaFind.matches,
+                            activeMatchIndex = state.novaFind.activeIndex,
+                            modifier = Modifier.weight(1f).fillMaxHeight()
+                        )
+                    }
+
+                    if (state.novaPreviewOpen) {
+                        if (isExpandedScreen) {
+                            Box(
+                                modifier = Modifier
+                                    .width(1.dp)
+                                    .fillMaxHeight()
+                                    .background(if (usesCustomEditorPaper) palette.border else glassTokens.borderColor)
+                            )
+                        }
+                        NovaMarkdownPreview(
+                            source = tfv.text,
+                            palette = palette,
+                            modifier = Modifier.weight(1f).fillMaxHeight()
+                        )
+                    }
+                }
+            }
+
+            if (state.novaZenMode) {
+                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    editorContent()
+                }
+            } else {
+                GlassSurfaceCard(
+                    strong = true,
+                    overrideColor = if (usesCustomEditorPaper) palette.bg.copy(alpha = 0.94f) else null,
+                    modifier = Modifier.weight(1f).fillMaxWidth()
+                ) {
+                    editorContent()
+                }
+            }
+
+            // 5. Pixel Glassy Pebble Status Bar (hidden in Zen mode)
             if (!state.novaZenMode) {
-                HorizontalDivider(color = palette.border)
                 val beforeCursor = tfv.text.take(minOf(tfv.selection.start, tfv.text.length))
                 val ln = beforeCursor.count { it == '\n' } + 1
                 val col = beforeCursor.length - (beforeCursor.lastIndexOf('\n') + 1) + 1
                 val stats = state.activeNovaStats
 
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(palette.surface)
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                GlassPebbleCapsule(
+                    strong = false,
+                    overrideColor = if (usesCustomEditorPaper) palette.surface.copy(alpha = 0.92f) else null,
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(
-                        text = "Ln $ln, Col $col",
-                        color = palette.muted,
-                        fontSize = 11.5.sp,
+                    Row(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(4.dp))
-                            .clickable { showGoto = true }
-                            .padding(horizontal = 4.dp, vertical = 2.dp)
-                    )
-                    Text(
-                        text = "${stats.words} words · ${stats.characters} chars · ~${stats.readingMinutes}m",
-                        color = palette.muted,
-                        fontSize = 11.5.sp,
-                        modifier = Modifier.weight(1f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    IconButton(onClick = { showStats = true }, modifier = Modifier.size(26.dp)) {
-                        Icon(Icons.Outlined.BarChart, contentDescription = "Document statistics", tint = palette.muted, modifier = Modifier.size(16.dp))
-                    }
-                    Box {
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         Text(
-                            text = activeTab?.language?.displayName ?: "Plain text",
-                            color = palette.accentText,
+                            text = "Ln $ln, Col $col",
+                            color = chromeMuted,
                             fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
                             modifier = Modifier
-                                .clip(RoundedCornerShape(4.dp))
-                                .clickable { showLangMenu = true }
-                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable { showGoto = true }
+                                .padding(horizontal = 4.dp, vertical = 2.dp)
                         )
-                        DropdownMenu(expanded = showLangMenu, onDismissRequest = { showLangMenu = false }) {
-                            NovaLanguage.entries.forEach { lang ->
-                                DropdownMenuItem(
-                                    text = { Text(lang.displayName) },
-                                    onClick = {
-                                        showLangMenu = false
-                                        viewModel.setNovaLanguage(lang)
-                                    }
-                                )
+                        Text(
+                            text = "${stats.words} words · ${stats.characters} chars · ~${stats.readingMinutes}m",
+                            color = chromeMuted,
+                            fontSize = 11.5.sp,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        IconButton(onClick = { showStats = true }, modifier = Modifier.size(26.dp)) {
+                            Icon(Icons.Outlined.BarChart, contentDescription = "Document statistics", tint = chromeMuted, modifier = Modifier.size(16.dp))
+                        }
+                        Box {
+                            Text(
+                                text = activeTab?.language?.displayName ?: "Plain text",
+                                color = chromeAccent,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable { showLangMenu = true }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                            DropdownMenu(expanded = showLangMenu, onDismissRequest = { showLangMenu = false }) {
+                                NovaLanguage.entries.forEach { lang ->
+                                    DropdownMenuItem(
+                                        text = { Text(lang.displayName) },
+                                        onClick = {
+                                            showLangMenu = false
+                                            viewModel.setNovaLanguage(lang)
+                                        }
+                                    )
+                                }
                             }
                         }
                     }
@@ -740,12 +877,10 @@ fun NovaPadScreen(
             }
         }
 
-        // Zen Mode exit chip
+        // Zen Mode exit pebble
         if (state.novaZenMode) {
-            Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = palette.raised,
-                border = androidx.compose.foundation.BorderStroke(1.dp, palette.border),
+            GlassPebbleCapsule(
+                overrideColor = palette.raised.copy(alpha = 0.92f),
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(14.dp)
@@ -824,6 +959,7 @@ private fun NovaEditorPane(
     onValueChange: (TextFieldValue) -> Unit,
     language: NovaLanguage,
     palette: NovaPalette,
+    editorBg: Color = Color.Transparent,
     font: NovaFont,
     fontSizeSp: Int,
     lineHeightMultiplier: Float,
@@ -866,7 +1002,7 @@ private fun NovaEditorPane(
 
     Row(
         modifier = modifier
-            .background(palette.bg)
+            .background(editorBg)
             .verticalScroll(vScroll)
             .padding(vertical = 12.dp)
     ) {
@@ -919,7 +1055,7 @@ private fun NovaEditorPane(
 private fun NovaMenuButton(
     label: String,
     icon: androidx.compose.ui.graphics.vector.ImageVector,
-    palette: NovaPalette,
+    tint: Color,
     expanded: Boolean,
     onToggle: () -> Unit,
     menuContent: @Composable () -> Unit
@@ -927,14 +1063,14 @@ private fun NovaMenuButton(
     Box {
         Row(
             modifier = Modifier
-                .clip(RoundedCornerShape(8.dp))
+                .clip(RoundedCornerShape(999.dp))
                 .clickable(onClick = onToggle)
                 .padding(horizontal = 8.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            Icon(icon, contentDescription = label, tint = palette.muted, modifier = Modifier.size(16.dp))
-            Text(label, color = palette.muted, fontSize = 12.5.sp)
+            Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(16.dp))
+            Text(label, color = tint, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
         }
         DropdownMenu(expanded = expanded, onDismissRequest = onToggle) {
             menuContent()

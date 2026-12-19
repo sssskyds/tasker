@@ -51,7 +51,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.model.TaskDateUtils
 import com.example.model.TaskItem
+import com.example.ui.theme.GlassSurfaceCard
 import com.example.ui.theme.JetBrainsMonoFamily
+import com.example.ui.theme.LocalGlassTokens
 import com.example.ui.theme.OverdueRowDark
 import com.example.ui.theme.OverdueRowLight
 import com.example.ui.theme.StatusAmberBgDark
@@ -100,28 +102,59 @@ fun KpiCard(
     isWarning: Boolean = false,
     modifier: Modifier = Modifier
 ) {
-    Surface(
+    val tokens = LocalGlassTokens.current
+    val dotColor = if (isWarning) MaterialTheme.colorScheme.error else tokens.accent
+    GlassSurfaceCard(
         modifier = modifier,
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surface,
-        border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-        tonalElevation = 1.dp
+        shape = RoundedCornerShape(if (tokens.isCompact) 18.dp else 22.dp),
+        overrideColor = if (isWarning) {
+            if (tokens.isDark) StatusRedBgDark.copy(alpha = 0.65f) else StatusRedBgLight.copy(alpha = 0.78f)
+        } else {
+            null
+        }
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(
+                    horizontal = if (tokens.isCompact) 10.dp else 13.dp,
+                    vertical = if (tokens.isCompact) 7.dp else 9.dp
+                ),
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
-            Text(
-                text = label.uppercase(),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(dotColor.copy(alpha = if (isWarning) 0.95f else 0.75f))
+                )
+                Text(
+                    text = label.uppercase(),
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = if (tokens.isCompact) 9.sp else 9.5.sp,
+                        letterSpacing = 0.55.sp,
+                        fontWeight = FontWeight.SemiBold
+                    ),
+                    color = if (isWarning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
             Text(
                 text = value,
-                style = MaterialTheme.typography.headlineSmall.copy(fontSize = 22.sp),
-                color = if (isWarning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                style = MaterialTheme.typography.headlineSmall.copy(
+                    fontSize = if (tokens.isCompact) 17.sp else 20.sp,
+                    fontWeight = FontWeight.Bold
+                ),
+                color = if (isWarning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
@@ -140,10 +173,11 @@ fun TaskItemCard(
     onDeleteToTrash: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val tokens = LocalGlassTokens.current
     val overdue = TaskDateUtils.isOverdue(task)
     val cardBg = when {
-        overdue -> if (darkTheme) OverdueRowDark else OverdueRowLight
-        else -> MaterialTheme.colorScheme.surface
+        overdue -> if (darkTheme) OverdueRowDark.copy(alpha = if (tokens.isGlass) 0.72f else 1f) else OverdueRowLight.copy(alpha = if (tokens.isGlass) 0.85f else 1f)
+        else -> tokens.surfaceBg
     }
     val (chipBg, chipFg) = statusChipColors(task.status, darkTheme)
     var statusMenuExpanded by remember { mutableStateOf(false) }
@@ -165,19 +199,19 @@ fun TaskItemCard(
         )
     }
 
-    Card(
+    GlassSurfaceCard(
         modifier = modifier
             .fillMaxWidth()
             .testTag("task_item_card_${task.id}")
+            .clip(RoundedCornerShape(tokens.cardCornerRadius))
             .clickable(onClick = onEdit),
-        shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(containerColor = cardBg),
-        border = androidx.compose.foundation.BorderStroke(
-            width = if (isSelected) 2.dp else 1.dp,
-            color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
-        )
+        selected = isSelected,
+        overrideColor = cardBg
     ) {
-        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(
+            modifier = Modifier.padding(tokens.cardPadding),
+            verticalArrangement = Arrangement.spacedBy(if (tokens.isCompact) 6.dp else 8.dp)
+        ) {
             // Top row: selection checkbox, Date, Status dropdown pill, Priority badge, quick actions
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -187,7 +221,7 @@ fun TaskItemCard(
                 IconButton(
                     onClick = onToggleSelect,
                     modifier = Modifier
-                        .size(40.dp)
+                        .size(if (tokens.isCompact) 34.dp else 38.dp)
                         .testTag("task_select_${task.id}")
                 ) {
                     Icon(
@@ -201,17 +235,20 @@ fun TaskItemCard(
                 Box {
                     Surface(
                         color = chipBg,
-                        shape = RoundedCornerShape(14.dp),
+                        shape = RoundedCornerShape(999.dp),
                         modifier = Modifier
-                            .defaultMinSize(minHeight = 32.dp)
-                            .clip(RoundedCornerShape(14.dp))
+                            .defaultMinSize(minHeight = 28.dp)
+                            .clip(RoundedCornerShape(999.dp))
                             .clickable { statusMenuExpanded = true }
                     ) {
                         Text(
                             text = task.status.ifBlank { "–" },
                             color = chipFg,
                             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
                         )
                     }
                     DropdownMenu(
@@ -247,7 +284,9 @@ fun TaskItemCard(
                             text = task.priority,
                             style = MaterialTheme.typography.labelSmall,
                             color = prioColor,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
                         )
                     }
                 }
@@ -258,7 +297,10 @@ fun TaskItemCard(
                     Text(
                         text = task.date,
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        fontFamily = JetBrainsMonoFamily,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
             }
@@ -320,54 +362,63 @@ fun TaskItemCard(
             // Bottom row: Follow-up date & row actions
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                if (task.followUp.isNotBlank()) {
-                    Icon(
-                        imageVector = Icons.Outlined.Event,
-                        contentDescription = null,
-                        modifier = Modifier.size(15.dp),
-                        tint = if (overdue) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        text = if (overdue) "Follow-up ${task.followUp} (Overdue)" else "Follow-up ${task.followUp}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (overdue) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                        fontWeight = if (overdue) FontWeight.Bold else FontWeight.Medium
-                    )
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (task.followUp.isNotBlank()) {
+                        Icon(
+                            imageVector = Icons.Outlined.Event,
+                            contentDescription = null,
+                            modifier = Modifier.size(14.dp),
+                            tint = if (overdue) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = if (overdue) "Due ${task.followUp} (Overdue)" else "Follow-up ${task.followUp}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (overdue) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontWeight = if (overdue) FontWeight.Bold else FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
-
-                Spacer(Modifier.weight(1f))
 
                 IconButton(
                     onClick = onEdit,
-                    modifier = Modifier.minimumInteractiveComponentSize()
+                    modifier = Modifier.size(36.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.Edit,
                         contentDescription = "Edit task",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(19.dp)
                     )
                 }
                 IconButton(
                     onClick = onRepeatWeekly,
-                    modifier = Modifier.minimumInteractiveComponentSize()
+                    modifier = Modifier.size(36.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.Repeat,
                         contentDescription = "Complete and repeat weekly",
-                        tint = MaterialTheme.colorScheme.primary
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(19.dp)
                     )
                 }
                 IconButton(
                     onClick = onDeleteToTrash,
-                    modifier = Modifier.minimumInteractiveComponentSize()
+                    modifier = Modifier.size(36.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.DeleteOutline,
                         contentDescription = "Move task to trash",
-                        tint = MaterialTheme.colorScheme.error
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(19.dp)
                     )
                 }
             }

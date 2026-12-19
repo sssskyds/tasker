@@ -1,14 +1,24 @@
 package com.example.data.remote
 
+import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.content.IntentSender
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.util.Base64
 import androidx.browser.customtabs.CustomTabsIntent
+import com.google.android.gms.auth.api.identity.AuthorizationRequest
+import com.google.android.gms.auth.api.identity.AuthorizationResult
+import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.CommonStatusCodes
+import com.google.android.gms.common.api.Scope
+import com.google.android.gms.tasks.Task
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
@@ -23,19 +33,27 @@ import java.net.ServerSocket
 import java.net.SocketTimeoutException
 import java.security.MessageDigest
 import java.security.SecureRandom
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 data class OAuthSignInResult(
     val accessToken: String,
     val email: String = ""
 )
 
+sealed class NativeAuthOutcome {
+    data class Authorized(val result: OAuthSignInResult) : NativeAuthOutcome()
+    data class NeedsResolution(val intentSender: IntentSender) : NativeAuthOutcome()
+}
+
 /**
- * Handles Google OAuth 2.0 PKCE flow for Android:
- *  - Mode 1: Android OAuth Client ID via RFC 8252 Custom URI Scheme (`com.aistudio.tasktracker.nvpdtx:/oauth2redirect`)
+ * Handles Google OAuth 2.0 on Android:
+ *  - Mode 1 (Default & Recommended): Native Google Play Services (`Identity.getAuthorizationClient`)
+ *    Automatically matches the app's Package Name + SHA-1 to the user's Android OAuth Client in
+ *    Google Cloud Console — no browser redirect, no custom URI scheme errors, no client secret.
  *  - Mode 2: Desktop OAuth Client ID via Loopback Redirect (`http://127.0.0.1:<port>/oauth2redirect`)
- *
- * Access tokens remain strictly in memory. Pending PKCE state and offline refresh token are kept
- * in app-private SharedPreferences so sign-in survives Activity recreation and app restarts until Sign Out.
+ *  - Mode 3: Android OAuth Client ID via Custom URI Scheme (`com.aistudio.tasktracker.nvpdtx:/oauth2redirect`),
+ *    requires "Enable custom URI scheme" in Google Cloud Console → Android OAuth Client → Advanced Settings.
  */
 class GoogleOAuthManager(
     context: Context,
@@ -61,6 +79,23 @@ class GoogleOAuthManager(
         private const val KEY_PENDING_CLIENT_SECRET = "pending_client_secret"
         private const val KEY_PENDING_REDIRECT = "pending_redirect"
         private const val KEY_REFRESH_TOKEN = "refresh_token"
+        private const val KEY_NATIVE_AUTH_ACTIVE = "native_auth_active"
+
+        private val NATIVE_SCOPE_URIS = listOf(
+            "https://www.googleapis.com/auth/spreadsheets",
+            "https://www.googleapis.com/auth/drive.file",
+            "https://www.googleapis.com/auth/userinfo.email",
+            "https://www.googleapis.com/auth/userinfo.profile"
+        )
+
+        fun sanitizeClientId(raw: String): String = raw.replace(Regex("\\s+"), "")
+
+        fun isValidGoogleClientId(raw: String): Boolean {
+            val clean = sanitizeClientId(raw)
+            return clean.isNotEmpty() &&
+                clean.endsWith(".apps.googleusercontent.com") &&
+                clean.length > ".apps.googleusercontent.com".length + 4
+        }
 
         fun isOAuthRedirect(scheme: String?, host: String?, path: String?): Boolean {
             if (scheme != APP_PACKAGE_SCHEME) return false
@@ -117,10 +152,134 @@ class GoogleOAuthManager(
 
     fun hasSavedRefreshToken(): Boolean = !refreshToken.isNullOrBlank()
 
+    fun isUsingNativeAuthSession(): Boolean = prefs.getBoolean(KEY_NATIVE_AUTH_ACTIVE, false)
+
+    fun hasAnyRestorableSession(): Boolean = isUsingNativeAuthSession() || hasSavedRefreshToken()
+
     fun setManualAccessToken(token: String, expiresInSeconds: Long = 3500L) {
         accessToken = token.trim()
         tokenExpiresAtMs = System.currentTimeMillis() + (expiresInSeconds - 120L).coerceAtLeast(60L) * 1000L
     }
+
+    // =========================================================================
+    // MODE 1: NATIVE ANDROID GOOGLE PLAY SERVICES (AuthorizationClient)
+    // =========================================================================
+
+    private fun buildNativeAuthRequest(): AuthorizationRequest =
+        AuthorizationRequest.builder()
+            .setRequestedScopes(NATIVE_SCOPE_URIS.map { Scope(it) })
+            .build()
+
+    private suspend fun <T> Task<T>.awaitResult(): T = suspendCancellableCoroutine { cont ->
+        addOnSuccessListener { result ->
+            if (cont.isActive) cont.resume(result)
+        }
+        addOnFailureListener { err ->
+            if (cont.isActive) cont.resumeWithException(err)
+        }
+        addOnCanceledListener {
+            if (cont.isActive) cont.cancel()
+        }
+    }
+
+    private fun friendlyPlayServicesError(err: Throwable): String {
+        val apiEx = err as? ApiException
+        val code = apiEx?.statusCode
+        return when (code) {
+            CommonStatusCodes.DEVELOPER_ERROR ->
+                "Android OAuth setup mismatch (Error 10): verify your Google Cloud Android OAuth Client has Package Name $APP_PACKAGE_SCHEME and the exact SHA-1 shown in Setup, and that Drive & Sheets APIs are enabled."
+            CommonStatusCodes.CANCELED, 12501 ->
+                "Google sign-in cancelled"
+            CommonStatusCodes.NETWORK_ERROR ->
+                "Network error contacting Google Play Services — check your internet connection"
+            CommonStatusCodes.SIGN_IN_REQUIRED ->
+                "Google account sign-in required — tap Sign in with Google again"
+            1, // ConnectionResult.SERVICE_MISSING
+            2, // ConnectionResult.SERVICE_VERSION_UPDATE_REQUIRED
+            3, // ConnectionResult.SERVICE_DISABLED
+            9, // ConnectionResult.SERVICE_INVALID
+            CommonStatusCodes.API_NOT_CONNECTED ->
+                "Google Play Services is unavailable or outdated on this device — switch to Desktop Client mode in Setup."
+            else ->
+                "Native Google sign-in failed${if (code != null) " (code $code)" else ""}: ${err.message ?: "Unknown error"}"
+        }
+    }
+
+    /**
+     * Initiates native Android OAuth via Google Play Services Identity AuthorizationClient.
+     * Either returns an access token immediately (already consented) or an IntentSender to launch
+     * the native Google consent bottom sheet.
+     */
+    suspend fun startNativeGoogleSignIn(context: Context): Result<NativeAuthOutcome> = withContext(Dispatchers.IO) {
+        runCatching {
+            val client = Identity.getAuthorizationClient(context)
+            val authResult: AuthorizationResult = client.authorize(buildNativeAuthRequest()).awaitResult()
+            if (authResult.hasResolution()) {
+                val pending = authResult.pendingIntent
+                    ?: throw IllegalStateException("Google Play Services requested consent but returned no launcher")
+                NativeAuthOutcome.NeedsResolution(pending.intentSender)
+            } else {
+                val tok = authResult.accessToken
+                    ?: throw IllegalStateException("Google Play Services did not return an access token")
+                acceptNativeAccessToken(tok)
+            }
+        }.fold(
+            onSuccess = { Result.success(it) },
+            onFailure = { Result.failure(IllegalStateException(friendlyPlayServicesError(it), it)) }
+        )
+    }
+
+    /**
+     * Completes native Android OAuth after the user approves the Google Play Services consent sheet.
+     */
+    suspend fun handleNativeAuthorizationIntent(
+        resultCode: Int,
+        data: Intent?
+    ): Result<OAuthSignInResult> = withContext(Dispatchers.IO) {
+        if (resultCode != Activity.RESULT_OK || data == null) {
+            return@withContext Result.failure(IllegalStateException("Google sign-in cancelled"))
+        }
+        runCatching {
+            val authResult = Identity.getAuthorizationClient(appContext).getAuthorizationResultFromIntent(data)
+            val tok = authResult.accessToken
+                ?: throw IllegalStateException("No access token returned by Google Play Services")
+            val outcome = acceptNativeAccessToken(tok)
+            outcome.result
+        }.fold(
+            onSuccess = { Result.success(it) },
+            onFailure = { Result.failure(IllegalStateException(friendlyPlayServicesError(it), it)) }
+        )
+    }
+
+    private fun acceptNativeAccessToken(tok: String): NativeAuthOutcome.Authorized {
+        accessToken = tok
+        tokenExpiresAtMs = System.currentTimeMillis() + 50L * 60_000L
+        prefs.edit().putBoolean(KEY_NATIVE_AUTH_ACTIVE, true).apply()
+        val email = fetchUserEmailBlocking(tok)
+        return NativeAuthOutcome.Authorized(OAuthSignInResult(accessToken = tok, email = email))
+    }
+
+    /**
+     * Silently refreshes the access token using Google Play Services when no UI resolution is required.
+     */
+    suspend fun refreshNativeTokenSilently(): Boolean = withContext(Dispatchers.IO) {
+        if (!isUsingNativeAuthSession()) return@withContext false
+        runCatching {
+            val authResult = Identity.getAuthorizationClient(appContext)
+                .authorize(buildNativeAuthRequest())
+                .awaitResult()
+            if (authResult.hasResolution()) return@runCatching false
+            val tok = authResult.accessToken
+            if (tok.isNullOrBlank()) return@runCatching false
+            accessToken = tok
+            tokenExpiresAtMs = System.currentTimeMillis() + 50L * 60_000L
+            true
+        }.getOrDefault(false)
+    }
+
+    // =========================================================================
+    // MODE 2 & 3: BROWSER PKCE FLOWS (Desktop Loopback & Custom URI Scheme)
+    // =========================================================================
 
     private fun generatePkcePair(): Triple<String, String, String> {
         val verifierBytes = ByteArray(32).also { SecureRandom().nextBytes(it) }
@@ -159,7 +318,7 @@ class GoogleOAuthManager(
             val customTabs = CustomTabsIntent.Builder()
                 .setShowTitle(true)
                 .build()
-            if (context !is android.app.Activity) {
+            if (context !is Activity) {
                 customTabs.intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             customTabs.launchUrl(context, uri)
@@ -172,11 +331,11 @@ class GoogleOAuthManager(
     }
 
     /**
-     * Launches OAuth sign-in for an Android OAuth Client ID using custom URI scheme redirect.
-     * Result arrives via MainActivity intent -> handleRedirectUri().
+     * Launches browser OAuth sign-in for an Android OAuth Client ID using custom URI scheme redirect.
+     * Note: Google requires "Enable custom URI scheme" in Cloud Console → Android OAuth Client → Advanced Settings.
      */
     fun launchOAuthSignIn(context: Context, clientId: String, clientSecret: String = "") {
-        val cleanClientId = clientId.trim()
+        val cleanClientId = sanitizeClientId(clientId)
         val (codeVerifier, codeChallenge, state) = generatePkcePair()
 
         prefs.edit()
@@ -201,7 +360,7 @@ class GoogleOAuthManager(
         clientSecret: String = ""
     ): Result<OAuthSignInResult> = withContext(Dispatchers.IO) {
         cancelPendingLoopback()
-        val cleanClientId = clientId.trim()
+        val cleanClientId = sanitizeClientId(clientId)
         val cleanSecret = clientSecret.trim()
         val (codeVerifier, codeChallenge, state) = generatePkcePair()
 
@@ -349,7 +508,7 @@ class GoogleOAuthManager(
                     val errDesc = obj?.get("error_description")?.jsonPrimitive?.content
                         ?: errCode.ifBlank { "HTTP ${resp.code}" }
                     val hint = if (errDesc.contains("client_secret", ignoreCase = true)) {
-                        " (Desktop/Web OAuth clients require your Client Secret in Setup, or use an Android OAuth Client ID)"
+                        " (Desktop/Web OAuth clients require your Client Secret in Setup, or switch to Android Native sign-in)"
                     } else ""
                     throw IllegalStateException("Token exchange failed: $errDesc$hint")
                 }
@@ -358,6 +517,7 @@ class GoogleOAuthManager(
                 val exp = obj["expires_in"]?.jsonPrimitive?.content?.toLongOrNull() ?: 3500L
                 val ref = obj["refresh_token"]?.jsonPrimitive?.content
                 accessToken = tok
+                prefs.edit().putBoolean(KEY_NATIVE_AUTH_ACTIVE, false).apply()
                 if (!ref.isNullOrBlank()) {
                     refreshToken = ref
                     prefs.edit().putString(KEY_REFRESH_TOKEN, ref).apply()
@@ -391,10 +551,14 @@ class GoogleOAuthManager(
         clientId: String,
         clientSecret: String = ""
     ): Boolean = withContext(Dispatchers.IO) {
+        if (isUsingNativeAuthSession()) {
+            return@withContext refreshNativeTokenSilently()
+        }
         val rt = refreshToken ?: prefs.getString(KEY_REFRESH_TOKEN, null) ?: return@withContext false
-        if (clientId.isBlank()) return@withContext false
+        val cleanId = sanitizeClientId(clientId)
+        if (cleanId.isBlank()) return@withContext false
         val formBuilder = FormBody.Builder()
-            .add("client_id", clientId.trim())
+            .add("client_id", cleanId)
             .add("refresh_token", rt)
             .add("grant_type", "refresh_token")
         if (clientSecret.isNotBlank()) {
@@ -430,7 +594,10 @@ class GoogleOAuthManager(
         refreshToken = null
         tokenExpiresAtMs = 0L
         clearPendingPkce()
-        prefs.edit().remove(KEY_REFRESH_TOKEN).apply()
+        prefs.edit()
+            .remove(KEY_REFRESH_TOKEN)
+            .putBoolean(KEY_NATIVE_AUTH_ACTIVE, false)
+            .apply()
         if (!tok.isNullOrBlank()) {
             runCatching {
                 val form = FormBody.Builder().add("token", tok).build()

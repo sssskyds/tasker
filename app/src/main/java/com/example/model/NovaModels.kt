@@ -73,7 +73,8 @@ data class NovaTab(
     val content: String = "",
     val savedContent: String = "",
     val langId: String = NovaLanguage.TEXT.id,
-    val position: Int = 0
+    val position: Int = 0,
+    val updatedAt: String = ""
 ) {
     val language: NovaLanguage get() = NovaLanguage.fromId(langId)
     val isUnsaved: Boolean get() = content != savedContent

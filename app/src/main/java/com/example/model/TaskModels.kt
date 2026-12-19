@@ -3,6 +3,7 @@ package com.example.model
 import kotlinx.serialization.Serializable
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
+import java.time.temporal.WeekFields
 import java.util.UUID
 
 @Serializable
@@ -61,21 +62,73 @@ data class TaskFilters(
     val fromDate: String = "",
     val toDate: String = "",
     val dueSoonOnly: Boolean = false,
+    val openOnly: Boolean = false,
+    val overdueOnly: Boolean = false,
     val sortColumn: SortColumn = SortColumn.Date,
     val sortAscending: Boolean = false
 )
 
 @Serializable
 enum class OAuthFlowMode(val label: String) {
-    ANDROID_CUSTOM_URI("Android OAuth Client"),
-    LOOPBACK_LOCALHOST("Desktop OAuth Client (Loopback)")
+    NATIVE_PLAY_SERVICES("Android (Native)"),
+    LOOPBACK_LOCALHOST("Desktop Client"),
+    ANDROID_CUSTOM_URI("Custom URI (Browser)")
 }
 
 enum class TrackerViewMode(val label: String) {
     LIST("List"),
+    CALENDAR("Calendar"),
     BOARD("Board"),
     TIMELINE("Timeline")
 }
+
+enum class CalendarRangeMode(val label: String) {
+    MONTH("Month"),
+    WEEK("Week"),
+    DAY("Day")
+}
+
+enum class CalendarDateFilter(val label: String) {
+    ALL("All"),
+    PLANS("Plans"),
+    FOLLOWUPS("Follow-ups")
+}
+
+enum class CalendarEntryKind {
+    PLAN,
+    FOLLOWUP,
+    BOTH
+}
+
+data class CalendarEntry(
+    val key: String,
+    val task: TaskItem,
+    val dateIso: String,
+    val kind: CalendarEntryKind,
+    val overdue: Boolean,
+    val done: Boolean
+)
+
+data class CalendarDayCell(
+    val iso: String,
+    val dayNumber: Int,
+    val inCurrentMonth: Boolean,
+    val isToday: Boolean,
+    val isWeekend: Boolean
+)
+
+data class IsoCalendarWeek(
+    val year: Int,
+    val week: Int,
+    val dayOfWeek: Int,
+    val code: String,
+    val weekCode: String
+)
+
+data class CalendarNavLabel(
+    val label: String,
+    val isCurrent: Boolean
+)
 
 enum class TimelineBucket(val title: String, val subtitle: String) {
     OVERDUE("Overdue Follow-ups", "Past follow-up date and not yet completed"),
@@ -96,7 +149,10 @@ data class FilterPreset(
     val priority: String = "",
     val fromDate: String = "",
     val toDate: String = "",
-    val dueSoonOnly: Boolean = false
+    val dueSoonOnly: Boolean = false,
+    val openOnly: Boolean = false,
+    val overdueOnly: Boolean = false,
+    val builtIn: Boolean = false
 )
 
 @Serializable
@@ -112,7 +168,7 @@ data class VersionSnapshot(
 data class DriveSyncState(
     val clientId: String = "",
     val clientSecret: String = "",
-    val oauthFlowMode: OAuthFlowMode = OAuthFlowMode.ANDROID_CUSTOM_URI,
+    val oauthFlowMode: OAuthFlowMode = OAuthFlowMode.NATIVE_PLAY_SERVICES,
     val userEmail: String = "",
     val sheetId: String = "",
     val sheetTitle: String = "",
@@ -147,9 +203,17 @@ object TaskDateUtils {
         }.getOrDefault("")
     }
 
+    fun parseLocalDateOrToday(iso: String, fallbackIso: String = todayIso()): LocalDate {
+        val norm = normalizeIso(iso).ifEmpty { normalizeIso(fallbackIso) }
+        return if (norm.isNotEmpty()) {
+            runCatching { LocalDate.parse(norm, ISO_FMT) }.getOrElse { LocalDate.now() }
+        } else {
+            LocalDate.now()
+        }
+    }
+
     fun addDaysIso(iso: String, days: Long): String {
-        val norm = normalizeIso(iso)
-        val base = if (norm.isNotEmpty()) LocalDate.parse(norm, ISO_FMT) else LocalDate.now()
+        val base = parseLocalDateOrToday(iso)
         return base.plusDays(days).format(ISO_FMT)
     }
 
@@ -159,9 +223,12 @@ object TaskDateUtils {
     fun isInProgressStatus(status: String): Boolean =
         Regex("progress|ongoing|doing|active", RegexOption.IGNORE_CASE).containsMatchIn(status)
 
-    fun isOverdue(task: TaskItem): Boolean {
+    fun isBlockedStatus(status: String): Boolean =
+        Regex("blocked|stuck|waiting", RegexOption.IGNORE_CASE).containsMatchIn(status)
+
+    fun isOverdue(task: TaskItem, today: String = todayIso()): Boolean {
         val fu = normalizeIso(task.followUp)
-        return fu.isNotEmpty() && fu < todayIso() && !isDoneStatus(task.status)
+        return fu.isNotEmpty() && fu < today && !isDoneStatus(task.status)
     }
 
     fun isDueSoon(task: TaskItem, today: String = todayIso()): Boolean {
@@ -195,6 +262,304 @@ object TaskDateUtils {
         remote.forEach { t -> merged[taskDedupKey(t)] = t }
         local.forEach { t -> merged[taskDedupKey(t)] = t }
         return merged.values.mapIndexed { idx, item -> item.copy(sortOrder = idx) }
+    }
+}
+
+object CalendarPlannerUtils {
+    val WEEKDAY_LABELS = listOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+    private val ISO_FMT: DateTimeFormatter = DateTimeFormatter.ISO_LOCAL_DATE
+    private val MONTH_YEAR_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("MMMM yyyy")
+    private val SHORT_MONTH_YEAR_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("MMM yyyy")
+    private val SHORT_MONTH_DAY_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("MMM d")
+    private val SHORT_WEEKDAY_MONTH_DAY_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE, MMM d")
+    private val FULL_DAY_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("EEEE, MMM d, yyyy")
+
+    private fun priorityRank(priority: String): Int = when {
+        priority.equals("High", ignoreCase = true) -> 0
+        priority.equals("Low", ignoreCase = true) -> 2
+        else -> 1
+    }
+
+    fun startOfWeekMonday(anchorIso: String): LocalDate {
+        val d = TaskDateUtils.parseLocalDateOrToday(anchorIso)
+        // DayOfWeek.MONDAY.value == 1 ... SUNDAY.value == 7
+        val offset = (d.dayOfWeek.value - 1).toLong()
+        return d.minusDays(offset)
+    }
+
+    fun buildWeekCells(anchorIso: String, todayIso: String = TaskDateUtils.todayIso()): List<CalendarDayCell> {
+        val anchor = TaskDateUtils.parseLocalDateOrToday(anchorIso, todayIso)
+        val monday = startOfWeekMonday(anchorIso)
+        return (0L until 7L).map { offset ->
+            val cur = monday.plusDays(offset)
+            val iso = cur.format(ISO_FMT)
+            val dow = cur.dayOfWeek.value
+            CalendarDayCell(
+                iso = iso,
+                dayNumber = cur.dayOfMonth,
+                inCurrentMonth = cur.monthValue == anchor.monthValue && cur.year == anchor.year,
+                isToday = iso == todayIso,
+                isWeekend = dow == 6 || dow == 7
+            )
+        }
+    }
+
+    fun buildMonthCells(anchorIso: String, todayIso: String = TaskDateUtils.todayIso()): List<CalendarDayCell> {
+        val anchor = TaskDateUtils.parseLocalDateOrToday(anchorIso, todayIso)
+        val firstOfMonth = LocalDate.of(anchor.year, anchor.monthValue, 1)
+        val leadingEmpty = firstOfMonth.dayOfWeek.value - 1 // Monday=0 ... Sunday=6
+        val daysInMonth = firstOfMonth.lengthOfMonth()
+        val totalCells = if (leadingEmpty + daysInMonth > 35) 42 else 35
+        val gridStart = firstOfMonth.minusDays(leadingEmpty.toLong())
+
+        return (0 until totalCells).map { idx ->
+            val cur = gridStart.plusDays(idx.toLong())
+            val iso = cur.format(ISO_FMT)
+            val dow = cur.dayOfWeek.value
+            CalendarDayCell(
+                iso = iso,
+                dayNumber = cur.dayOfMonth,
+                inCurrentMonth = cur.monthValue == anchor.monthValue && cur.year == anchor.year,
+                isToday = iso == todayIso,
+                isWeekend = dow == 6 || dow == 7
+            )
+        }
+    }
+
+    fun shiftAnchorDate(anchorIso: String, mode: CalendarRangeMode, delta: Int): String {
+        val base = TaskDateUtils.parseLocalDateOrToday(anchorIso)
+        val shifted = when (mode) {
+            CalendarRangeMode.DAY -> base.plusDays(delta.toLong())
+            CalendarRangeMode.WEEK -> base.plusWeeks(delta.toLong())
+            CalendarRangeMode.MONTH -> base.plusMonths(delta.toLong())
+        }
+        return shifted.format(ISO_FMT)
+    }
+
+    fun formatHeading(anchorIso: String, mode: CalendarRangeMode): String {
+        val d = TaskDateUtils.parseLocalDateOrToday(anchorIso)
+        return when (mode) {
+            CalendarRangeMode.MONTH -> d.format(MONTH_YEAR_FMT)
+            CalendarRangeMode.DAY -> d.format(FULL_DAY_FMT)
+            CalendarRangeMode.WEEK -> {
+                val mon = startOfWeekMonday(anchorIso)
+                val sun = mon.plusDays(6)
+                when {
+                    mon.monthValue == sun.monthValue && mon.year == sun.year ->
+                        "${mon.format(SHORT_MONTH_DAY_FMT)} – ${sun.dayOfMonth}, ${sun.year}"
+                    mon.year == sun.year ->
+                        "${mon.format(SHORT_MONTH_DAY_FMT)} – ${sun.format(SHORT_MONTH_DAY_FMT)}, ${sun.year}"
+                    else ->
+                        "${mon.format(SHORT_MONTH_DAY_FMT)}, ${mon.year} – ${sun.format(SHORT_MONTH_DAY_FMT)}, ${sun.year}"
+                }
+            }
+        }
+    }
+
+    fun formatShortDate(iso: String): String =
+        TaskDateUtils.parseLocalDateOrToday(iso).format(SHORT_MONTH_DAY_FMT)
+
+    /**
+     * Computes ISO-8601 calendar week and day of week (1 = Monday .. 7 = Sunday).
+     * Example: Monday of ISO week 50 -> code = "CL 50.1", weekCode = "CL 50".
+     */
+    fun isoCalendarWeek(iso: String): IsoCalendarWeek {
+        val d = TaskDateUtils.parseLocalDateOrToday(iso)
+        val isoFields = WeekFields.ISO
+        val week = d.get(isoFields.weekOfWeekBasedYear())
+        val year = d.get(isoFields.weekBasedYear())
+        val dayOfWeek = d.dayOfWeek.value // 1 = Monday .. 7 = Sunday
+        val ww = week.toString().padStart(2, '0')
+        return IsoCalendarWeek(
+            year = year,
+            week = week,
+            dayOfWeek = dayOfWeek,
+            code = "CL $ww.$dayOfWeek",
+            weekCode = "CL $ww"
+        )
+    }
+
+    /**
+     * ISO calendar week range spanning the first through last day of the month (e.g. "CL 49–53").
+     */
+    fun monthCalendarWeekRange(iso: String): String {
+        val d = TaskDateUtils.parseLocalDateOrToday(iso)
+        val firstOfMonth = LocalDate.of(d.year, d.monthValue, 1).format(ISO_FMT)
+        val lastOfMonth = LocalDate.of(d.year, d.monthValue, d.lengthOfMonth()).format(ISO_FMT)
+        val firstWeek = isoCalendarWeek(firstOfMonth).week.toString().padStart(2, '0')
+        val lastWeek = isoCalendarWeek(lastOfMonth).week.toString().padStart(2, '0')
+        return if (firstWeek == lastWeek) "CL $firstWeek" else "CL $firstWeek–$lastWeek"
+    }
+
+    fun calendarWeekCode(iso: String, mode: CalendarRangeMode): String = when (mode) {
+        CalendarRangeMode.DAY -> isoCalendarWeek(iso).code
+        CalendarRangeMode.WEEK -> isoCalendarWeek(iso).weekCode
+        CalendarRangeMode.MONTH -> monthCalendarWeekRange(iso)
+    }
+
+    /**
+     * Context-aware center switcher label matching the web calendar toolbar:
+     * - Day: Today / Tomorrow / Yesterday / "Mon, Dec 14"
+     * - Week: This Week / Next Week / Last Week / "CL 50"
+     * - Month: This Month / Next Month / Last Month / "Dec 2026"
+     */
+    fun navSwitcherLabel(
+        anchorIso: String,
+        mode: CalendarRangeMode,
+        todayIso: String = TaskDateUtils.todayIso()
+    ): CalendarNavLabel {
+        val normAnchor = TaskDateUtils.normalizeIso(anchorIso).ifEmpty { TaskDateUtils.normalizeIso(todayIso).ifEmpty { TaskDateUtils.todayIso() } }
+        val normToday = TaskDateUtils.normalizeIso(todayIso).ifEmpty { TaskDateUtils.todayIso() }
+        val anchorDate = TaskDateUtils.parseLocalDateOrToday(normAnchor, normToday)
+        val todayDate = TaskDateUtils.parseLocalDateOrToday(normToday)
+
+        return when (mode) {
+            CalendarRangeMode.DAY -> when (normAnchor) {
+                normToday -> CalendarNavLabel("Today", isCurrent = true)
+                TaskDateUtils.addDaysIso(normToday, 1) -> CalendarNavLabel("Tomorrow", isCurrent = false)
+                TaskDateUtils.addDaysIso(normToday, -1) -> CalendarNavLabel("Yesterday", isCurrent = false)
+                else -> CalendarNavLabel(anchorDate.format(SHORT_WEEKDAY_MONTH_DAY_FMT), isCurrent = false)
+            }
+            CalendarRangeMode.WEEK -> {
+                val anchorMon = startOfWeekMonday(normAnchor)
+                val thisMon = startOfWeekMonday(normToday)
+                when (anchorMon) {
+                    thisMon -> CalendarNavLabel("This Week", isCurrent = true)
+                    thisMon.plusWeeks(1) -> CalendarNavLabel("Next Week", isCurrent = false)
+                    thisMon.minusWeeks(1) -> CalendarNavLabel("Last Week", isCurrent = false)
+                    else -> CalendarNavLabel(isoCalendarWeek(normAnchor).weekCode, isCurrent = false)
+                }
+            }
+            CalendarRangeMode.MONTH -> {
+                val monthDiff = (anchorDate.year - todayDate.year) * 12 + (anchorDate.monthValue - todayDate.monthValue)
+                when (monthDiff) {
+                    0 -> CalendarNavLabel("This Month", isCurrent = true)
+                    1 -> CalendarNavLabel("Next Month", isCurrent = false)
+                    -1 -> CalendarNavLabel("Last Month", isCurrent = false)
+                    else -> CalendarNavLabel(anchorDate.format(SHORT_MONTH_YEAR_FMT), isCurrent = false)
+                }
+            }
+        }
+    }
+
+    fun displayTitle(task: TaskItem): String {
+        val raw = task.project.ifBlank { task.description }.ifBlank { "Untitled plan" }
+        return raw.replace(Regex("\\*\\*|__|`"), "").trim().ifEmpty { "Untitled plan" }
+    }
+
+    fun buildDateIndex(
+        tasks: List<TaskItem>,
+        filter: CalendarDateFilter = CalendarDateFilter.ALL,
+        todayIso: String = TaskDateUtils.todayIso()
+    ): Map<String, List<CalendarEntry>> {
+        val map = LinkedHashMap<String, MutableList<CalendarEntry>>()
+        fun addEntry(dateIso: String, entry: CalendarEntry) {
+            map.getOrPut(dateIso) { mutableListOf() }.add(entry)
+        }
+
+        for (task in tasks) {
+            val planDate = TaskDateUtils.normalizeIso(task.date)
+            val followDate = TaskDateUtils.normalizeIso(task.followUp)
+            val done = TaskDateUtils.isDoneStatus(task.status)
+            val overdue = TaskDateUtils.isOverdue(task, todayIso)
+
+            when (filter) {
+                CalendarDateFilter.PLANS -> {
+                    if (planDate.isNotEmpty()) {
+                        val sameDay = followDate == planDate
+                        addEntry(
+                            planDate,
+                            CalendarEntry(
+                                key = "${task.id}:plan",
+                                task = task,
+                                dateIso = planDate,
+                                kind = if (sameDay) CalendarEntryKind.BOTH else CalendarEntryKind.PLAN,
+                                overdue = sameDay && overdue,
+                                done = done
+                            )
+                        )
+                    }
+                }
+                CalendarDateFilter.FOLLOWUPS -> {
+                    if (followDate.isNotEmpty()) {
+                        addEntry(
+                            followDate,
+                            CalendarEntry(
+                                key = "${task.id}:followup",
+                                task = task,
+                                dateIso = followDate,
+                                kind = CalendarEntryKind.FOLLOWUP,
+                                overdue = overdue,
+                                done = done
+                            )
+                        )
+                    }
+                }
+                CalendarDateFilter.ALL -> {
+                    if (planDate.isNotEmpty() && followDate.isNotEmpty() && planDate == followDate) {
+                        addEntry(
+                            planDate,
+                            CalendarEntry(
+                                key = "${task.id}:both",
+                                task = task,
+                                dateIso = planDate,
+                                kind = CalendarEntryKind.BOTH,
+                                overdue = overdue,
+                                done = done
+                            )
+                        )
+                    } else {
+                        if (planDate.isNotEmpty()) {
+                            addEntry(
+                                planDate,
+                                CalendarEntry(
+                                    key = "${task.id}:plan",
+                                    task = task,
+                                    dateIso = planDate,
+                                    kind = CalendarEntryKind.PLAN,
+                                    overdue = false,
+                                    done = done
+                                )
+                            )
+                        }
+                        if (followDate.isNotEmpty()) {
+                            addEntry(
+                                followDate,
+                                CalendarEntry(
+                                    key = "${task.id}:followup",
+                                    task = task,
+                                    dateIso = followDate,
+                                    kind = CalendarEntryKind.FOLLOWUP,
+                                    overdue = overdue,
+                                    done = done
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        val comparator = Comparator<CalendarEntry> { a, b ->
+            if (a.done != b.done) return@Comparator if (a.done) 1 else -1
+            if (a.overdue != b.overdue) return@Comparator if (a.overdue) -1 else 1
+            val pa = priorityRank(a.task.priority)
+            val pb = priorityRank(b.task.priority)
+            if (pa != pb) pa - pb else displayTitle(a.task).compareTo(displayTitle(b.task), ignoreCase = true)
+        }
+        map.values.forEach { it.sortWith(comparator) }
+        return map
+    }
+
+    fun overdueCarryOverTasks(
+        tasks: List<TaskItem>,
+        dayEntries: List<CalendarEntry>,
+        todayIso: String = TaskDateUtils.todayIso()
+    ): List<TaskItem> {
+        val alreadyShownIds = dayEntries.map { it.task.id }.toSet()
+        return tasks
+            .filter { TaskDateUtils.isOverdue(it, todayIso) && it.id !in alreadyShownIds }
+            .sortedBy { TaskDateUtils.normalizeIso(it.followUp) }
     }
 }
 

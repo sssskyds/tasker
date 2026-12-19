@@ -10,12 +10,19 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.model.AppColorMode
 import com.example.model.ChoiceLists
 import com.example.model.FilterPreset
 import com.example.model.NovaFont
 import com.example.model.NovaSettings
 import com.example.model.NovaTheme
 import com.example.model.OAuthFlowMode
+import com.example.model.PlanCreateDraft
+import com.example.model.QuickAddDraft
+import com.example.model.TaskCreateDraft
+import com.example.model.WorkspaceDrafts
+import com.example.model.WorkspaceSettings
+import com.example.util.NovaSyncMeta
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.encodeToString
@@ -25,9 +32,11 @@ private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(na
 
 data class StoredAppPreferences(
     val trackerDarkMode: Boolean = false,
+    val workspaceSettings: WorkspaceSettings = WorkspaceSettings(),
+    val drafts: WorkspaceDrafts = WorkspaceDrafts(),
     val oauthClientId: String = "",
     val oauthClientSecret: String = "",
-    val oauthFlowMode: OAuthFlowMode = OAuthFlowMode.ANDROID_CUSTOM_URI,
+    val oauthFlowMode: OAuthFlowMode = OAuthFlowMode.NATIVE_PLAY_SERVICES,
     val signedInEmail: String = "",
     val connectedSheetId: String = "",
     val connectedSheetTitle: String = "",
@@ -38,7 +47,8 @@ data class StoredAppPreferences(
     val lastSyncedSheetValuesJson: String = "",
     val novaActiveTabIndex: Int = 0,
     val novaUntitledSeq: Int = 1,
-    val novaSettings: NovaSettings = NovaSettings()
+    val novaSettings: NovaSettings = NovaSettings(),
+    val novaSyncMeta: NovaSyncMeta = NovaSyncMeta()
 )
 
 class PreferencesRepository(
@@ -47,6 +57,11 @@ class PreferencesRepository(
 ) {
     private object Keys {
         val TRACKER_DARK = booleanPreferencesKey("tracker_dark")
+        val WORKSPACE_SETTINGS_JSON = stringPreferencesKey("workspace_settings_json")
+        val TASK_CREATE_DRAFT_JSON = stringPreferencesKey("task_create_draft_json")
+        val PLAN_CREATE_DRAFT_JSON = stringPreferencesKey("plan_create_draft_json")
+        val TABLE_QUICK_DRAFT_JSON = stringPreferencesKey("table_quick_draft_json")
+        val DAY_QUICK_DRAFT_JSON = stringPreferencesKey("day_quick_draft_json")
         val OAUTH_CLIENT_ID = stringPreferencesKey("oauth_client_id")
         val OAUTH_CLIENT_SECRET = stringPreferencesKey("oauth_client_secret")
         val OAUTH_FLOW_MODE = stringPreferencesKey("oauth_flow_mode")
@@ -69,6 +84,7 @@ class PreferencesRepository(
         val NOVA_GUTTER = booleanPreferencesKey("nova_gutter")
         val NOVA_CUR_LINE = booleanPreferencesKey("nova_cur_line")
         val NOVA_AS_DELAY = longPreferencesKey("nova_as_delay")
+        val NOVA_SYNC_META_JSON = stringPreferencesKey("nova_sync_meta_json")
     }
 
     val preferencesFlow: Flow<StoredAppPreferences> = context.dataStore.data.map { prefs ->
@@ -82,10 +98,40 @@ class PreferencesRepository(
 
         val flowMode = prefs[Keys.OAUTH_FLOW_MODE]?.let { name ->
             OAuthFlowMode.entries.firstOrNull { it.name == name }
-        } ?: OAuthFlowMode.ANDROID_CUSTOM_URI
+        } ?: OAuthFlowMode.NATIVE_PLAY_SERVICES
+
+        val legacyDark = prefs[Keys.TRACKER_DARK] ?: false
+        val workspaceSettings = prefs[Keys.WORKSPACE_SETTINGS_JSON]?.let { raw ->
+            runCatching { json.decodeFromString<WorkspaceSettings>(raw) }.getOrNull()
+        } ?: WorkspaceSettings(
+            colorMode = if (legacyDark) AppColorMode.DARK else AppColorMode.LIGHT
+        )
+
+        val taskDraft = prefs[Keys.TASK_CREATE_DRAFT_JSON]?.takeIf { it.isNotBlank() }?.let { raw ->
+            runCatching { json.decodeFromString<TaskCreateDraft>(raw) }.getOrNull()
+        }?.takeIf { it.hasContent() }
+
+        val planDraft = prefs[Keys.PLAN_CREATE_DRAFT_JSON]?.takeIf { it.isNotBlank() }?.let { raw ->
+            runCatching { json.decodeFromString<PlanCreateDraft>(raw) }.getOrNull()
+        }?.takeIf { it.hasContent() }
+
+        val tableQuickDraft = prefs[Keys.TABLE_QUICK_DRAFT_JSON]?.takeIf { it.isNotBlank() }?.let { raw ->
+            runCatching { json.decodeFromString<QuickAddDraft>(raw) }.getOrNull()
+        } ?: QuickAddDraft()
+
+        val dayQuickDraft = prefs[Keys.DAY_QUICK_DRAFT_JSON]?.takeIf { it.isNotBlank() }?.let { raw ->
+            runCatching { json.decodeFromString<QuickAddDraft>(raw) }.getOrNull()
+        } ?: QuickAddDraft()
 
         StoredAppPreferences(
-            trackerDarkMode = prefs[Keys.TRACKER_DARK] ?: false,
+            trackerDarkMode = workspaceSettings.colorMode == AppColorMode.DARK,
+            workspaceSettings = workspaceSettings,
+            drafts = WorkspaceDrafts(
+                taskCreateDraft = taskDraft,
+                planCreateDraft = planDraft,
+                tableQuickDraft = tableQuickDraft,
+                dayQuickDraft = dayQuickDraft
+            ),
             oauthClientId = prefs[Keys.OAUTH_CLIENT_ID] ?: "",
             oauthClientSecret = prefs[Keys.OAUTH_CLIENT_SECRET] ?: "",
             oauthFlowMode = flowMode,
@@ -113,24 +159,90 @@ class PreferencesRepository(
                 showLineNumbers = prefs[Keys.NOVA_GUTTER] ?: true,
                 highlightCurrentLine = prefs[Keys.NOVA_CUR_LINE] ?: true,
                 autoSaveDelayMs = prefs[Keys.NOVA_AS_DELAY] ?: 1000L
-            )
+            ),
+            novaSyncMeta = prefs[Keys.NOVA_SYNC_META_JSON]?.takeIf { it.isNotBlank() }?.let { raw ->
+                runCatching { json.decodeFromString<NovaSyncMeta>(raw) }.getOrNull()
+            } ?: NovaSyncMeta()
         )
     }
 
+    suspend fun saveWorkspaceSettings(settings: WorkspaceSettings) {
+        context.dataStore.edit {
+            it[Keys.WORKSPACE_SETTINGS_JSON] = json.encodeToString(settings)
+            it[Keys.TRACKER_DARK] = settings.colorMode == AppColorMode.DARK
+        }
+    }
+
     suspend fun setTrackerDarkMode(dark: Boolean) {
-        context.dataStore.edit { it[Keys.TRACKER_DARK] = dark }
+        context.dataStore.edit { prefs ->
+            val current = prefs[Keys.WORKSPACE_SETTINGS_JSON]?.let { raw ->
+                runCatching { json.decodeFromString<WorkspaceSettings>(raw) }.getOrNull()
+            } ?: WorkspaceSettings()
+            val updated = current.copy(colorMode = if (dark) AppColorMode.DARK else AppColorMode.LIGHT)
+            prefs[Keys.WORKSPACE_SETTINGS_JSON] = json.encodeToString(updated)
+            prefs[Keys.TRACKER_DARK] = dark
+        }
+    }
+
+    suspend fun saveTaskCreateDraft(draft: TaskCreateDraft?) {
+        context.dataStore.edit {
+            if (draft == null || !draft.hasContent()) {
+                it.remove(Keys.TASK_CREATE_DRAFT_JSON)
+            } else {
+                it[Keys.TASK_CREATE_DRAFT_JSON] = json.encodeToString(draft)
+            }
+        }
+    }
+
+    suspend fun savePlanCreateDraft(draft: PlanCreateDraft?) {
+        context.dataStore.edit {
+            if (draft == null || !draft.hasContent()) {
+                it.remove(Keys.PLAN_CREATE_DRAFT_JSON)
+            } else {
+                it[Keys.PLAN_CREATE_DRAFT_JSON] = json.encodeToString(draft)
+            }
+        }
+    }
+
+    suspend fun saveTableQuickDraft(draft: QuickAddDraft?) {
+        context.dataStore.edit {
+            if (draft == null || !draft.hasContent()) {
+                it.remove(Keys.TABLE_QUICK_DRAFT_JSON)
+            } else {
+                it[Keys.TABLE_QUICK_DRAFT_JSON] = json.encodeToString(draft)
+            }
+        }
+    }
+
+    suspend fun saveDayQuickDraft(draft: QuickAddDraft?) {
+        context.dataStore.edit {
+            if (draft == null || !draft.hasContent()) {
+                it.remove(Keys.DAY_QUICK_DRAFT_JSON)
+            } else {
+                it[Keys.DAY_QUICK_DRAFT_JSON] = json.encodeToString(draft)
+            }
+        }
+    }
+
+    suspend fun clearAllDrafts() {
+        context.dataStore.edit {
+            it.remove(Keys.TASK_CREATE_DRAFT_JSON)
+            it.remove(Keys.PLAN_CREATE_DRAFT_JSON)
+            it.remove(Keys.TABLE_QUICK_DRAFT_JSON)
+            it.remove(Keys.DAY_QUICK_DRAFT_JSON)
+        }
     }
 
     suspend fun saveOAuthConfig(clientId: String, clientSecret: String, mode: OAuthFlowMode) {
         context.dataStore.edit {
-            it[Keys.OAUTH_CLIENT_ID] = clientId.trim()
+            it[Keys.OAUTH_CLIENT_ID] = clientId.replace(Regex("\\s+"), "")
             it[Keys.OAUTH_CLIENT_SECRET] = clientSecret.trim()
             it[Keys.OAUTH_FLOW_MODE] = mode.name
         }
     }
 
     suspend fun saveOAuthClientId(clientId: String) {
-        context.dataStore.edit { it[Keys.OAUTH_CLIENT_ID] = clientId.trim() }
+        context.dataStore.edit { it[Keys.OAUTH_CLIENT_ID] = clientId.replace(Regex("\\s+"), "") }
     }
 
     suspend fun saveSignedInEmail(email: String) {
@@ -177,7 +289,20 @@ class PreferencesRepository(
         }
     }
 
+    suspend fun saveNovaSyncMeta(meta: NovaSyncMeta) {
+        context.dataStore.edit {
+            it[Keys.NOVA_SYNC_META_JSON] = json.encodeToString(meta)
+        }
+    }
+
+    suspend fun clearNovaSyncMeta() {
+        context.dataStore.edit {
+            it.remove(Keys.NOVA_SYNC_META_JSON)
+        }
+    }
+
     suspend fun resetNovaSettings() {
         saveNovaState(0, 1, NovaSettings())
     }
 }
+
