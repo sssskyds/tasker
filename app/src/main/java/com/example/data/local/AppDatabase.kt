@@ -110,7 +110,9 @@ data class NovaTabEntity(
     val savedContent: String,
     val langId: String,
     val position: Int,
-    val updatedAt: String = ""
+    val updatedAt: String = "",
+    val isMinimized: Boolean = false,
+    val isDraft: Boolean = false
 ) {
     fun toModel(): NovaTab = NovaTab(
         id = id,
@@ -119,7 +121,9 @@ data class NovaTabEntity(
         savedContent = savedContent,
         langId = langId,
         position = position,
-        updatedAt = updatedAt
+        updatedAt = updatedAt,
+        isMinimized = isMinimized,
+        isDraft = isDraft
     )
 
     companion object {
@@ -130,7 +134,9 @@ data class NovaTabEntity(
             savedContent = tab.savedContent,
             langId = tab.langId,
             position = pos,
-            updatedAt = tab.updatedAt
+            updatedAt = tab.updatedAt,
+            isMinimized = tab.isMinimized,
+            isDraft = tab.isDraft
         )
     }
 }
@@ -203,7 +209,7 @@ interface AppDao {
 
 @Database(
     entities = [TaskEntity::class, TrashEntity::class, SnapshotEntity::class, NovaTabEntity::class],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -217,6 +223,13 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE nova_tabs ADD COLUMN isMinimized INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE nova_tabs ADD COLUMN isDraft INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         @Volatile
         private var INSTANCE: AppDatabase? = null
 
@@ -227,7 +240,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "task_tracker_novapad.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { INSTANCE = it }
             }

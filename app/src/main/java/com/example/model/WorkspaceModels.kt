@@ -195,9 +195,20 @@ data class ReleaseNoteEntry(
 )
 
 object AppReleaseNotes {
-    const val CURRENT_VERSION = "2.3.0"
+    const val CURRENT_VERSION = "2.3.1"
 
     val entries: List<ReleaseNoteEntry> = listOf(
+        ReleaseNoteEntry(
+            version = "2.3.1",
+            date = "2026-12-20",
+            headline = "Live 2.5s Sync, Dual-Device Conflict Picker & NovaPad File Manager",
+            summary = "Delivers near-instant cross-device sync with Web, asks which changes to keep when both devices edit simultaneously, and adds full NovaPad file management.",
+            highlights = listOf(
+                "Live 2.5s NovaPad polling & 6s Tracker polling with 650ms push debounce and periodic fallback check.",
+                "Interactive dual-device conflict prompt: when both Phone and Web edit the same note or task, choose Keep Phone, Keep Web / Drive, or Keep Both.",
+                "NovaPad File Manager: pinned Last Tab & All Files switcher, Draft badges, Minimize on × without deleting, and Rename + Save to Drive without downloading."
+            )
+        ),
         ReleaseNoteEntry(
             version = "2.3.0",
             date = "2026-12-20",

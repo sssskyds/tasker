@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -167,8 +168,10 @@ fun NovaPadScreen(
     var showSettings by remember { mutableStateOf(false) }
     var showStats by remember { mutableStateOf(false) }
     var showGoto by remember { mutableStateOf(false) }
+    var showAllFiles by remember { mutableStateOf(false) }
+    var allFilesQuery by remember { mutableStateOf("") }
     var renameTabIndex by remember { mutableStateOf<Int?>(null) }
-    var closeConfirmTabIndex by remember { mutableStateOf<Int?>(null) }
+    var deleteConfirmTabIndex by remember { mutableStateOf<Int?>(null) }
     var tabContextMenuIndex by remember { mutableStateOf<Int?>(null) }
     var showLangMenu by remember { mutableStateOf(false) }
 
@@ -262,12 +265,20 @@ fun NovaPadScreen(
         return ls to le
     }
 
-    val commands = remember(activeTab, state.novaSettings, sysDark) {
+    val commands = remember(activeTab, state.novaTabs.size, state.activeNovaIndex, state.novaSettings, sysDark) {
         listOf(
-            NovaCommandItem("newTab", "New tab", "File") { viewModel.newNovaTab() },
-            NovaCommandItem("open", "Open file…", "File") { openFileLauncher.launch(arrayOf("text/*", "*/*")) },
-            NovaCommandItem("saveAs", "Save / Export file…", "File") {
-                val suggested = (activeTab?.name ?: "untitled") + (activeTab?.language?.extension ?: ".txt")
+            NovaCommandItem("newTab", "New draft tab", "File") { viewModel.newNovaTab() },
+            NovaCommandItem("allFiles", "All files (${state.novaTabs.size})…", "File") {
+                allFilesQuery = ""
+                showAllFiles = true
+            },
+            NovaCommandItem("lastTab", "Last opened tab", "File") { viewModel.switchToLastNovaTab() },
+            NovaCommandItem("renameFile", "Rename file…", "File") { renameTabIndex = state.activeNovaIndex },
+            NovaCommandItem("saveDrive", "Save to Drive", "File") { viewModel.saveNovaTabToDrive(state.activeNovaIndex) },
+            NovaCommandItem("open", "Open local file…", "File") { openFileLauncher.launch(arrayOf("text/*", "*/*")) },
+            NovaCommandItem("saveAs", "Export / Download file…", "File") {
+                val suggested = activeTab?.name?.takeIf { it.contains('.') }
+                    ?: ((activeTab?.name ?: "untitled") + (activeTab?.language?.extension ?: ".txt"))
                 saveAsLauncher.launch(suggested)
             },
             NovaCommandItem("exportHtml", "Export as HTML", "File") { exportHtml() },
@@ -544,121 +555,221 @@ fun NovaPadScreen(
                     }
                 }
 
-                // 2. Floating Glassy Pebble Tab Strip
+                // 2. Floating Glassy Pebble Tab Strip with pinned Last-Tab & All-Files controls
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    state.novaTabs.forEachIndexed { idx, tab ->
-                        val isActive = idx == state.activeNovaIndex
-                        Box {
-                            GlassPebbleCapsule(
-                                selected = isActive,
-                                strong = isActive,
-                                overrideColor = when {
-                                    usesCustomEditorPaper && isActive -> palette.surface.copy(alpha = 0.96f)
-                                    usesCustomEditorPaper -> palette.surface2.copy(alpha = 0.8f)
-                                    isActive -> glassTokens.accentSoft
-                                    else -> glassTokens.controlBg
-                                },
-                                modifier = Modifier
-                                    .testTag("nova_tab_$idx")
-                                    .clickable {
-                                        if (isActive) tabContextMenuIndex = idx else viewModel.switchNovaTab(idx)
-                                    }
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        state.novaTabs.forEachIndexed { idx, tab ->
+                            if (tab.isMinimized) return@forEachIndexed
+                            val isActive = idx == state.activeNovaIndex
+                            Box {
+                                GlassPebbleCapsule(
+                                    selected = isActive,
+                                    strong = isActive,
+                                    overrideColor = when {
+                                        usesCustomEditorPaper && isActive -> palette.surface.copy(alpha = 0.96f)
+                                        usesCustomEditorPaper -> palette.surface2.copy(alpha = 0.8f)
+                                        isActive -> glassTokens.accentSoft
+                                        else -> glassTokens.controlBg
+                                    },
+                                    modifier = Modifier
+                                        .testTag("nova_tab_$idx")
+                                        .clickable {
+                                            if (isActive) tabContextMenuIndex = idx else viewModel.switchNovaTab(idx)
+                                        }
                                 ) {
-                                    if (tab.isUnsaved) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(6.dp)
-                                                .clip(CircleShape)
-                                                .background(chromeAccent)
-                                        )
-                                    }
-                                    Text(
-                                        text = tab.name,
-                                        color = if (isActive) {
-                                            if (usesCustomEditorPaper) palette.text else glassTokens.accentSoftText
-                                        } else {
-                                            chromeMuted
-                                        },
-                                        fontSize = 12.5.sp,
-                                        fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    IconButton(
-                                        onClick = {
-                                            if (tab.isUnsaved && tab.content.isNotBlank()) {
-                                                closeConfirmTabIndex = idx
-                                            } else {
-                                                viewModel.closeNovaTab(idx)
-                                            }
-                                        },
-                                        modifier = Modifier.size(20.dp)
+                                    Row(
+                                        modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                                     ) {
-                                        Icon(
-                                            Icons.Outlined.Close,
-                                            contentDescription = "Close tab",
-                                            tint = chromeMuted,
-                                            modifier = Modifier.size(13.dp)
+                                        if (tab.isUnsaved) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(6.dp)
+                                                    .clip(CircleShape)
+                                                    .background(chromeAccent)
+                                            )
+                                        }
+                                        Text(
+                                            text = tab.name,
+                                            color = if (isActive) {
+                                                if (usesCustomEditorPaper) palette.text else glassTokens.accentSoftText
+                                            } else {
+                                                chromeMuted
+                                            },
+                                            fontSize = 12.5.sp,
+                                            fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
                                         )
+                                        if (tab.isDraft) {
+                                            Surface(
+                                                shape = RoundedCornerShape(999.dp),
+                                                color = Color(0x28F59E0B)
+                                            ) {
+                                                Text(
+                                                    text = "Draft",
+                                                    color = Color(0xFFD97706),
+                                                    fontSize = 9.5.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                                )
+                                            }
+                                        }
+                                        IconButton(
+                                            onClick = { viewModel.minimizeNovaTab(idx) },
+                                            modifier = Modifier.size(20.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Outlined.Close,
+                                                contentDescription = "Minimize tab (keeps file)",
+                                                tint = chromeMuted,
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                        }
                                     }
                                 }
-                            }
 
-                            DropdownMenu(
-                                expanded = tabContextMenuIndex == idx,
-                                onDismissRequest = { tabContextMenuIndex = null }
-                            ) {
-                                DropdownMenuItem(
-                                    text = { Text("Rename tab") },
-                                    onClick = {
-                                        tabContextMenuIndex = null
-                                        renameTabIndex = idx
-                                    }
-                                )
-                                if (idx > 0) {
+                                DropdownMenu(
+                                    expanded = tabContextMenuIndex == idx,
+                                    onDismissRequest = { tabContextMenuIndex = null }
+                                ) {
                                     DropdownMenuItem(
-                                        text = { Text("Move left") },
+                                        text = { Text("Rename file…") },
                                         onClick = {
                                             tabContextMenuIndex = null
-                                            viewModel.moveNovaTab(idx, -1)
+                                            renameTabIndex = idx
                                         }
                                     )
-                                }
-                                if (idx < state.novaTabs.lastIndex) {
                                     DropdownMenuItem(
-                                        text = { Text("Move right") },
+                                        text = { Text("Save to Drive") },
                                         onClick = {
                                             tabContextMenuIndex = null
-                                            viewModel.moveNovaTab(idx, 1)
+                                            viewModel.saveNovaTabToDrive(idx)
+                                        }
+                                    )
+                                    if (idx > 0) {
+                                        DropdownMenuItem(
+                                            text = { Text("Move left") },
+                                            onClick = {
+                                                tabContextMenuIndex = null
+                                                viewModel.moveNovaTab(idx, -1)
+                                            }
+                                        )
+                                    }
+                                    if (idx < state.novaTabs.lastIndex) {
+                                        DropdownMenuItem(
+                                            text = { Text("Move right") },
+                                            onClick = {
+                                                tabContextMenuIndex = null
+                                                viewModel.moveNovaTab(idx, 1)
+                                            }
+                                        )
+                                    }
+                                    HorizontalDivider()
+                                    DropdownMenuItem(
+                                        text = { Text("Minimize tab") },
+                                        onClick = {
+                                            tabContextMenuIndex = null
+                                            viewModel.minimizeNovaTab(idx)
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Delete permanently…", color = MaterialTheme.colorScheme.error) },
+                                        onClick = {
+                                            tabContextMenuIndex = null
+                                            deleteConfirmTabIndex = idx
                                         }
                                     )
                                 }
                             }
                         }
+
+                        GlassPebbleCapsule(
+                            overrideColor = if (usesCustomEditorPaper) palette.surface.copy(alpha = 0.85f) else glassTokens.controlBg,
+                            modifier = Modifier
+                                .size(32.dp)
+                                .testTag("nova_new_tab_button")
+                        ) {
+                            IconButton(
+                                onClick = { viewModel.newNovaTab() },
+                                modifier = Modifier.fillMaxSize()
+                            ) {
+                                Icon(Icons.Outlined.Add, contentDescription = "New draft tab", tint = chromeMuted, modifier = Modifier.size(17.dp))
+                            }
+                        }
                     }
 
+                    // Pinned quick-jump: Last opened tab
                     GlassPebbleCapsule(
-                        overrideColor = if (usesCustomEditorPaper) palette.surface.copy(alpha = 0.85f) else glassTokens.controlBg,
+                        overrideColor = if (usesCustomEditorPaper) palette.surface.copy(alpha = 0.88f) else glassTokens.controlBg,
                         modifier = Modifier
-                            .size(32.dp)
-                            .testTag("nova_new_tab_button")
+                            .height(32.dp)
+                            .clickable { viewModel.switchToLastNovaTab() }
                     ) {
-                        IconButton(
-                            onClick = { viewModel.newNovaTab() },
-                            modifier = Modifier.fillMaxSize()
+                        Row(
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
                         ) {
-                            Icon(Icons.Outlined.Add, contentDescription = "New tab", tint = chromeMuted, modifier = Modifier.size(17.dp))
+                            Text(
+                                text = "↩",
+                                color = chromeAccent,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            if (isExpandedScreen) {
+                                Text(
+                                    text = "Last",
+                                    color = chromeText,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                    }
+
+                    // Pinned All Files switcher (shows open + minimized + draft files)
+                    GlassPebbleCapsule(
+                        overrideColor = if (usesCustomEditorPaper) palette.surface.copy(alpha = 0.92f) else glassTokens.accentSoft,
+                        modifier = Modifier
+                            .height(32.dp)
+                            .clickable {
+                                allFilesQuery = ""
+                                showAllFiles = true
+                            }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                Icons.Outlined.Description,
+                                contentDescription = "All files",
+                                tint = if (usesCustomEditorPaper) palette.accentText else glassTokens.accentSoftText,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = "Files (${state.novaTabs.size})",
+                                color = if (usesCustomEditorPaper) palette.text else glassTokens.accentSoftText,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
                         }
                     }
                 }
@@ -1028,6 +1139,150 @@ fun NovaPadScreen(
             }
         )
     }
+    if (showAllFiles) {
+        val q = allFilesQuery.trim().lowercase()
+        val filtered = state.novaTabs.mapIndexed { idx, tab -> idx to tab }.filter { (_, tab) ->
+            q.isEmpty() || tab.name.lowercase().contains(q) || tab.content.lowercase().contains(q)
+        }
+        AlertDialog(
+            onDismissRequest = { showAllFiles = false },
+            title = {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("All Files (${state.novaTabs.size})")
+                    TextButton(onClick = {
+                        showAllFiles = false
+                        viewModel.newNovaTab()
+                    }) { Text("+ New Draft") }
+                }
+            },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = allFilesQuery,
+                        onValueChange = { allFilesQuery = it },
+                        placeholder = { Text("Search files by name or content…") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 120.dp, max = 360.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (filtered.isEmpty()) {
+                            Text(
+                                text = "No matching files.",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontSize = 13.sp,
+                                modifier = Modifier.padding(vertical = 12.dp)
+                            )
+                        }
+                        filtered.forEach { (idx, tab) ->
+                            val isActive = idx == state.activeNovaIndex && !tab.isMinimized
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (isActive) glassTokens.accentSoft else glassTokens.controlBg,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable {
+                                        viewModel.switchNovaTab(idx)
+                                        showAllFiles = false
+                                    }
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = tab.name,
+                                            fontWeight = if (isActive) FontWeight.Bold else FontWeight.SemiBold,
+                                            fontSize = 13.5.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        if (tab.isDraft) {
+                                            Surface(shape = RoundedCornerShape(999.dp), color = Color(0x28F59E0B)) {
+                                                Text(
+                                                    text = "Draft",
+                                                    color = Color(0xFFD97706),
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                )
+                                            }
+                                        }
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = if (tab.isMinimized) Color(0x2264748B) else Color(0x2210B981)
+                                        ) {
+                                            Text(
+                                                text = if (tab.isMinimized) "Minimized" else "Open",
+                                                color = if (tab.isMinimized) Color(0xFF64748B) else Color(0xFF059669),
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = "${tab.content.length} chars · ${tab.language.displayName}",
+                                            fontSize = 11.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            TextButton(
+                                                onClick = {
+                                                    showAllFiles = false
+                                                    renameTabIndex = idx
+                                                },
+                                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                                            ) { Text("Rename", fontSize = 11.5.sp) }
+                                            TextButton(
+                                                onClick = { viewModel.saveNovaTabToDrive(idx) },
+                                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                                            ) { Text("Save", fontSize = 11.5.sp) }
+                                            TextButton(
+                                                onClick = {
+                                                    showAllFiles = false
+                                                    deleteConfirmTabIndex = idx
+                                                },
+                                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                                            ) { Text("Delete", fontSize = 11.5.sp, color = MaterialTheme.colorScheme.error) }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showAllFiles = false }) { Text("Close") }
+            }
+        )
+    }
     renameTabIndex?.let { idx ->
         val tab = state.novaTabs.getOrNull(idx)
         if (tab != null) {
@@ -1038,20 +1293,100 @@ fun NovaPadScreen(
             )
         }
     }
-    closeConfirmTabIndex?.let { idx ->
+    deleteConfirmTabIndex?.let { idx ->
         val tab = state.novaTabs.getOrNull(idx)
         AlertDialog(
-            onDismissRequest = { closeConfirmTabIndex = null },
-            title = { Text("Close \"${tab?.name ?: ""}\"?") },
-            text = { Text("This tab has unsaved changes since it was last exported to a file.") },
+            onDismissRequest = { deleteConfirmTabIndex = null },
+            title = { Text("Delete \"${tab?.name ?: ""}\" permanently?") },
+            text = { Text("This removes the file from NovaPad and Google Drive sync. To just hide it from the tab bar, tap × on the tab instead.") },
             confirmButton = {
                 Button(onClick = {
-                    viewModel.closeNovaTab(idx)
-                    closeConfirmTabIndex = null
-                }) { Text("Close tab") }
+                    viewModel.deleteNovaTabPermanently(idx)
+                    deleteConfirmTabIndex = null
+                }) { Text("Delete") }
             },
             dismissButton = {
-                OutlinedButton(onClick = { closeConfirmTabIndex = null }) { Text("Cancel") }
+                OutlinedButton(onClick = { deleteConfirmTabIndex = null }) { Text("Cancel") }
+            }
+        )
+    }
+    if (state.pendingNovaConflicts.isNotEmpty()) {
+        val conflicts = state.pendingNovaConflicts
+        AlertDialog(
+            onDismissRequest = { /* User must pick which changes to keep */ },
+            title = {
+                Text(
+                    if (conflicts.size == 1) "Both devices updated \"${conflicts.first().tabName}\""
+                    else "Both devices updated ${conflicts.size} notes"
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "Choose which changes to keep. Your choice will sync immediately to both devices.",
+                        fontSize = 12.5.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    conflicts.forEach { c ->
+                        Text(
+                            text = "Note: ${c.tabName}",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color(0x182563EB),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp)) {
+                                Text("This Phone (Mobile)", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color(0xFF2563EB))
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = c.localContent.ifBlank { "(empty)" }.take(400),
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontSize = 11.5.sp
+                                )
+                            }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color(0x1810B981),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp)) {
+                                Text("Other Device (Web / Drive)", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color(0xFF059669))
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = c.remoteContent.ifBlank { "(empty)" }.take(400),
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontSize = 11.5.sp
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Button(onClick = { viewModel.resolvePendingNovaConflicts("mobile") }) {
+                        Text("Keep Phone")
+                    }
+                    Button(onClick = { viewModel.resolvePendingNovaConflicts("web") }) {
+                        Text("Keep Web / Drive")
+                    }
+                    OutlinedButton(onClick = { viewModel.resolvePendingNovaConflicts("both") }) {
+                        Text("Keep Both")
+                    }
+                }
             }
         )
     }

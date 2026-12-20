@@ -85,7 +85,8 @@ data class NovaSheetSyncResult(
     val remoteUpdatedCount: Int,
     val remoteAddedCount: Int,
     val remoteDeletedCount: Int,
-    val driveMirrorWarning: String? = null
+    val driveMirrorWarning: String? = null,
+    val pendingConflicts: List<com.example.util.NovaTabConflict> = emptyList()
 )
 
 class GoogleApiException(message: String, val httpCode: Int = 0) : Exception(message)
@@ -135,17 +136,29 @@ class GoogleDriveSheetsApi(
         driveFileIdCache.clear()
     }
 
+    private val driveMetaUnavailableSheets = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
     suspend fun fetchSpreadsheetModifiedTime(
         sheetId: String,
         clientId: String,
         clientSecret: String = ""
     ): String? {
-        val resp = gFetch(
-            "$DRIVE_FILES/$sheetId?fields=modifiedTime",
-            clientIdForRefresh = clientId,
-            clientSecretForRefresh = clientSecret
-        )
-        return resp["modifiedTime"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+        if (sheetId in driveMetaUnavailableSheets) return null
+        return try {
+            val resp = gFetch(
+                "$DRIVE_FILES/$sheetId?fields=modifiedTime",
+                clientIdForRefresh = clientId,
+                clientSecretForRefresh = clientSecret
+            )
+            resp["modifiedTime"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+        } catch (err: GoogleApiException) {
+            if (err.httpCode == 404 || err.httpCode == 403) {
+                driveMetaUnavailableSheets.add(sheetId)
+                null
+            } else {
+                throw err
+            }
+        }
     }
 
     private fun a1(title: String): String = "'" + title.replace("'", "''") + "'"
@@ -899,6 +912,21 @@ class GoogleDriveSheetsApi(
             remote = remote.tabs,
             localDirty = localDirty
         )
+        // If both devices edited the same note, pause before pushing so the user can choose which changes to keep.
+        if (merge.conflicts.isNotEmpty()) {
+            return NovaSheetSyncResult(
+                mergedTabs = merge.mergedTabs,
+                changedLocally = false,
+                pushed = false,
+                truncated = false,
+                updatedAt = remote.updatedAt,
+                conflictCount = merge.conflictCount,
+                remoteUpdatedCount = merge.remoteUpdatedCount,
+                remoteAddedCount = merge.remoteAddedCount,
+                remoteDeletedCount = merge.remoteDeletedCount,
+                pendingConflicts = merge.conflicts
+            )
+        }
         if (!merge.shouldPush) {
             return NovaSheetSyncResult(
                 mergedTabs = merge.mergedTabs,

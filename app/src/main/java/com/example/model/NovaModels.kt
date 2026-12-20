@@ -74,10 +74,12 @@ data class NovaTab(
     val savedContent: String = "",
     val langId: String = NovaLanguage.TEXT.id,
     val position: Int = 0,
-    val updatedAt: String = ""
+    val updatedAt: String = "",
+    val isMinimized: Boolean = false,
+    val isDraft: Boolean = false
 ) {
     val language: NovaLanguage get() = NovaLanguage.fromId(langId)
-    val isUnsaved: Boolean get() = content != savedContent
+    val isUnsaved: Boolean get() = content != savedContent || isDraft
 }
 
 data class NovaSettings(

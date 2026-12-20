@@ -21,6 +21,15 @@ data class ThreeWayTextMergeResult(
     val hadConflict: Boolean
 )
 
+data class NovaTabConflict(
+    val tabId: String,
+    val tabName: String,
+    val langId: String,
+    val localContent: String,
+    val remoteContent: String,
+    val mergedContent: String
+)
+
 data class NovaTabsMergeResult(
     val mergedTabs: List<NovaTab>,
     val changedLocally: Boolean,
@@ -29,7 +38,8 @@ data class NovaTabsMergeResult(
     val remoteUpdatedCount: Int,
     val remoteAddedCount: Int,
     val localDeletedCount: Int,
-    val remoteDeletedCount: Int
+    val remoteDeletedCount: Int,
+    val conflicts: List<NovaTabConflict> = emptyList()
 )
 
 /**
@@ -564,6 +574,7 @@ object NovaSyncMerger {
             normLocal.forEach { keys.add(normalizeTabKey(it.name)) }
 
             val merged = mutableListOf<NovaTab>()
+            val conflictList = mutableListOf<NovaTabConflict>()
             var conflicts = 0
             var remoteUpdated = 0
             var remoteAdded = 0
@@ -594,11 +605,24 @@ object NovaSyncMerger {
                             }
                             else -> {
                                 val textMerge = mergeTextThreeWay("", l.content, r.content)
-                                if (textMerge.hadConflict) conflicts += 1
+                                val resolvedLang = if (l.langId == NovaLanguage.TEXT.id) r.langId else l.langId
+                                if (textMerge.hadConflict) {
+                                    conflicts += 1
+                                    conflictList.add(
+                                        NovaTabConflict(
+                                            tabId = l.id,
+                                            tabName = l.name,
+                                            langId = resolvedLang,
+                                            localContent = l.content,
+                                            remoteContent = r.content,
+                                            mergedContent = textMerge.text
+                                        )
+                                    )
+                                }
                                 if (textMerge.text != l.content) remoteUpdated += 1
                                 merged.add(
                                     l.copy(
-                                        langId = if (l.langId == NovaLanguage.TEXT.id) r.langId else l.langId,
+                                        langId = resolvedLang,
                                         content = textMerge.text,
                                         savedContent = textMerge.text,
                                         updatedAt = ""
@@ -620,7 +644,8 @@ object NovaSyncMerger {
                 remoteUpdatedCount = remoteUpdated,
                 remoteAddedCount = remoteAdded,
                 localDeletedCount = 0,
-                remoteDeletedCount = 0
+                remoteDeletedCount = 0,
+                conflicts = conflictList
             )
         }
 
@@ -641,6 +666,7 @@ object NovaSyncMerger {
         secondary.forEach { orderedKeys.add(normalizeTabKey(it.name)) }
 
         val merged = mutableListOf<NovaTab>()
+        val conflictList = mutableListOf<NovaTabConflict>()
         var conflicts = 0
         var remoteUpdated = 0
         var remoteAdded = 0
@@ -722,10 +748,22 @@ object NovaSyncMerger {
                         tabsContentEqual(l, r) -> merged.add(l.copy(updatedAt = r.updatedAt))
                         else -> {
                             val textMerge = mergeTextThreeWay(b.content, l.content, r.content)
-                            if (textMerge.hadConflict) conflicts += 1
-                            if (textMerge.text != l.content) remoteUpdated += 1
                             val resolvedLang = if (l.langId == b.langId) r.langId else l.langId
                             val resolvedName = if (l.name == b.name) r.name else l.name
+                            if (textMerge.hadConflict) {
+                                conflicts += 1
+                                conflictList.add(
+                                    NovaTabConflict(
+                                        tabId = l.id,
+                                        tabName = resolvedName,
+                                        langId = resolvedLang,
+                                        localContent = l.content,
+                                        remoteContent = r.content,
+                                        mergedContent = textMerge.text
+                                    )
+                                )
+                            }
+                            if (textMerge.text != l.content) remoteUpdated += 1
                             merged.add(
                                 l.copy(
                                     name = resolvedName,
@@ -750,11 +788,24 @@ object NovaSyncMerger {
                         merged.add(withStableId(r, l.id))
                     } else {
                         val textMerge = mergeTextThreeWay("", l.content, r.content)
-                        if (textMerge.hadConflict) conflicts += 1
+                        val resolvedLang = if (l.langId == NovaLanguage.TEXT.id) r.langId else l.langId
+                        if (textMerge.hadConflict) {
+                            conflicts += 1
+                            conflictList.add(
+                                NovaTabConflict(
+                                    tabId = l.id,
+                                    tabName = l.name,
+                                    langId = resolvedLang,
+                                    localContent = l.content,
+                                    remoteContent = r.content,
+                                    mergedContent = textMerge.text
+                                )
+                            )
+                        }
                         if (textMerge.text != l.content) remoteUpdated += 1
                         merged.add(
                             l.copy(
-                                langId = if (l.langId == NovaLanguage.TEXT.id) r.langId else l.langId,
+                                langId = resolvedLang,
                                 content = textMerge.text,
                                 savedContent = textMerge.text,
                                 updatedAt = ""
@@ -804,7 +855,8 @@ object NovaSyncMerger {
             remoteUpdatedCount = remoteUpdated,
             remoteAddedCount = remoteAdded,
             localDeletedCount = localDeleted,
-            remoteDeletedCount = remoteDeleted
+            remoteDeletedCount = remoteDeleted,
+            conflicts = conflictList
         )
     }
 }
