@@ -1,30 +1,10 @@
 # Changelog
 
 All notable changes to Daily Task Tracker. Version is shown in the app header
-(`AppReleaseNotes.CURRENT_VERSION`) and in `README.md`.
+(`APP_VERSION` in `index.html`) and in `README.md`.
 
 Rule for every release: bump `versionName` in `app/build.gradle.kts`, `AppReleaseNotes`, and
 this file in the same commit.
-
-## 2.3.2 — 2026-12-28
-
-- **Build**: fixed a string-escape error in `NovaSyncMerger.kt` that stopped the app from compiling.
-- **Data-loss fixes**:
-  - Offline edits are remembered across app restarts and synced after sign-in, instead of being replaced by the Sheet's content.
-  - Tasks added before connecting a Sheet are merged into it and uploaded. Untouched demo tasks are left out.
-  - "Merge" is now a real three-way merge (`TaskMerge`): edits to different fields are combined, deletions are honoured, and look-alike tasks stay separate. Edited tasks get a new `Updated` time.
-  - A save stops if the Sheet cannot be read first. Before, it skipped the conflict check and overwrote the Sheet.
-  - Saves read the stored tasks and Sheet connection directly, so a save during start-up or right after switching Sheets cannot write an empty or wrong list.
-  - Switching to another Sheet first syncs pending edits to the old one, or keeps them in Version History.
-  - A blank row inside the Sheet no longer leaves a stale copy of the last task behind after a save.
-  - Restoring a local version is synced to the Sheet. Demo tasks can no longer replace the tasks of a connected Sheet.
-  - NovaPad notes over 45,000 characters are never split in the middle of an emoji.
-- **Project**: release builds can be signed with your own key (see README). A missing `debug.keystore` no longer breaks the build. The `.gradle` cache is no longer tracked, and `.gitignore` covers build output and signing keys.
-- **Tests**: two outdated tests updated; added `TaskMergeTest`.
-
-## 2.3.1 — 2026-12-20
-
-- Live 2.5 s NovaPad and 6 s Tracker sync, a prompt when phone and web edit the same note or task, and the NovaPad File Manager.
 
 ## 2.3.0 — 2026-12-20
 

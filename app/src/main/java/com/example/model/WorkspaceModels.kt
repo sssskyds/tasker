@@ -195,19 +195,40 @@ data class ReleaseNoteEntry(
 )
 
 object AppReleaseNotes {
-    const val CURRENT_VERSION = "2.3.2"
+    const val CURRENT_VERSION = "2.4.2"
 
     val entries: List<ReleaseNoteEntry> = listOf(
         ReleaseNoteEntry(
-            version = "2.3.2",
-            date = "2026-12-28",
-            headline = "Data-Safety Fixes for Drive Sync",
-            summary = "Fixes cases where offline edits, tasks added before connecting a Sheet, or changes from the web app could be lost.",
+            version = "2.4.2",
+            date = "2026-12-22",
+            headline = "Interactive Preview Checklists & Fully Formatted Word (.docx) Export",
+            summary = "Makes Markdown checklist checkboxes clickable live in Preview and upgrades Word (.docx) export to resolve tables, callouts, math, [TOC], footnotes, checklists, and inline styles.",
             highlights = listOf(
-                "Edits made offline are remembered when the app closes and are synced next time, instead of being replaced by the Sheet.",
-                "Tasks added before you connect a Google Sheet are kept and uploaded.",
-                "Merging now combines edits from phone and web, and no longer brings back tasks you deleted on the other device.",
-                "If the Sheet cannot be read, the save stops instead of overwriting it, and demo tasks can no longer replace a connected Sheet."
+                "Interactive Checklists: tap any checkbox in Markdown Preview to toggle [ ] / [x] live in your note and sync to Google Sheets.",
+                "Rich Word (.docx) export: renders real Word tables with shaded headers & alignment, colored callout boxes, bold/italic/highlight/code/kbd/sup/sub runs, Unicode LaTeX math, [TOC], footnotes, and <details>."
+            )
+        ),
+        ReleaseNoteEntry(
+            version = "2.4.1",
+            date = "2026-12-22",
+            headline = "Butter-Smooth 60 FPS Markdown Editor & Instant Studio Preview",
+            summary = "Eliminates ANR freezes and blank white preview on large or rich Markdown documents with off-thread parsing, async KaTeX/Mermaid loading, and a single-Canvas line gutter.",
+            highlights = listOf(
+                "Fixed infinite parser loop on single-line $$ math / malformed blocks and moved Markdown HTML rendering off the UI thread.",
+                "Instant WebView preview paint (<30 ms): removed render-blocking CDN scripts from <head> and stopped background polls from reloading the preview.",
+                "Replaced hundreds of line-number Text composables with a single Canvas and moved syntax highlighting off the UI thread so 15,000+ char Markdown files scroll at 60 FPS."
+            )
+        ),
+        ReleaseNoteEntry(
+            version = "2.4.0",
+            date = "2026-12-22",
+            headline = "NovaPad v3.1.1 Studio: AMOLED Black, Quick Tools, Mermaid/LaTeX & DOCX/PDF Export",
+            summary = "Brings NovaPad v3.1.1 Markdown Studio to Android with AMOLED Black theme, context-aware Quick Tools bar, WebView Markdown preview with Mermaid v11 & KaTeX math, and DOCX/PDF/HTML export.",
+            highlights = listOf(
+                "6 NovaPad themes including pure AMOLED Black plus Mermaid (.mmd) syntax highlighting.",
+                "Context-aware Quick Tools bar above the keyboard adapting to Markdown, Mermaid, C/C++, JS, Python, HTML, CSS, JSON, SQL, Shell, XML, and Plain Text.",
+                "Upgraded Markdown Studio Preview supporting YAML frontmatter, [TOC], footnotes, ==highlights==, GitHub callouts, aligned tables, KaTeX math, and Mermaid v11 diagrams.",
+                "Added File → Export as DOCX, Export / Print PDF, and Studio HTML export alongside live 2.5s Google Sheets sync."
             )
         ),
         ReleaseNoteEntry(

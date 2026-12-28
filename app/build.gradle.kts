@@ -15,8 +15,8 @@ android {
         applicationId = "com.aistudio.tasktracker.nvpdtx"
         minSdk = 26
         targetSdk = 36
-        versionCode = 7
-        versionName = "2.3.2"
+        versionCode = 9
+        versionName = "2.4.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -38,30 +38,13 @@ android {
         }
     }
 
-    // Your own release key. Set these in ~/.gradle/gradle.properties or as environment variables,
-    // never in this repository.
-    fun releaseSecret(name: String): String? =
-        (findProperty(name) as String?) ?: System.getenv(name)
-    val releaseStoreFile = releaseSecret("RELEASE_STORE_FILE")
-    if (releaseStoreFile != null) {
-        signingConfigs.create("release") {
-            storeFile = file(releaseStoreFile)
-            storePassword = releaseSecret("RELEASE_STORE_PASSWORD")
-            keyAlias = releaseSecret("RELEASE_KEY_ALIAS")
-            keyPassword = releaseSecret("RELEASE_KEY_PASSWORD")
-        }
-    }
-    // Without a debug.keystore in the project, fall back to the one Android Studio creates
-    val debugSigning = signingConfigs.getByName("debugConfig").takeIf { it.storeFile?.exists() == true }
-        ?: signingConfigs.getByName("debug")
-
     buildTypes {
         debug {
-            signingConfig = debugSigning
+            signingConfig = signingConfigs.getByName("debugConfig")
         }
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.findByName("release") ?: debugSigning
+            signingConfig = signingConfigs.getByName("debugConfig")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

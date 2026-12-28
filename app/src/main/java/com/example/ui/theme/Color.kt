@@ -141,6 +141,37 @@ val NovaDarkPalette = NovaPalette(
     tokPunc = Color(0x8CFFFFFF)
 )
 
+val NovaAmoledPalette = NovaPalette(
+    bg = Color(0xFF000000),
+    surface = Color(0xFF0A0C10),
+    surface2 = Color(0xFF14171F),
+    raised = Color(0xFF10131A),
+    border = Color(0x20FFFFFF),
+    text = Color(0xFFF1F5F9),
+    muted = Color(0xFF94A3B8),
+    faint = Color(0xFF5A6577),
+    accent = Color(0xFF22D3EE),
+    accentSoft = Color(0x2422D3EE),
+    accentText = Color(0xFF67E8F9),
+    green = Color(0xFF4ADE80),
+    greenSoft = Color(0x244ADE80),
+    orange = Color(0xFFFB923C),
+    orangeSoft = Color(0x24FB923C),
+    red = Color(0xFFFB7185),
+    curLine = Color(0x0CFFFFFF),
+    mark = Color(0x4DFACC15),
+    markActive = Color(0x8CFB923C),
+    tokCom = Color(0xFF64748B),
+    tokStr = Color(0xFF86EFAC),
+    tokNum = Color(0xFFFDE047),
+    tokKey = Color(0xFFC084FC),
+    tokFn = Color(0xFF38BDF8),
+    tokLit = Color(0xFF2DD4BF),
+    tokTag = Color(0xFFFB7185),
+    tokAttr = Color(0xFFFDBA74),
+    tokPunc = Color(0xFF7F8EA3)
+)
+
 val NovaSepiaPalette = NovaPalette(
     bg = Color(0xFFF6F3EB),
     surface = Color(0xFFEFEBE0),

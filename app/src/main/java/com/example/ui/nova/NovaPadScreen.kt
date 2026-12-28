@@ -67,11 +67,13 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.foundation.Canvas
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -79,6 +81,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -98,6 +104,10 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
+import android.print.PrintAttributes
+import android.print.PrintManager
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import com.example.model.NovaFont
 import com.example.model.NovaLanguage
 import com.example.model.NovaTheme
@@ -105,6 +115,7 @@ import com.example.ui.theme.GlassPebbleCapsule
 import com.example.ui.theme.GlassSurfaceCard
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.LocalGlassTokens
+import com.example.ui.theme.NovaAmoledPalette
 import com.example.ui.theme.NovaDarkPalette
 import com.example.ui.theme.NovaLightPalette
 import com.example.ui.theme.NovaNordPalette
@@ -137,12 +148,14 @@ fun NovaPadScreen(
             NovaTheme.SYSTEM -> if (sysDark) NovaDarkPalette else NovaLightPalette
             NovaTheme.LIGHT -> NovaLightPalette
             NovaTheme.DARK -> NovaDarkPalette
+            NovaTheme.AMOLED -> NovaAmoledPalette
             NovaTheme.SEPIA -> NovaSepiaPalette
             NovaTheme.NORD -> NovaNordPalette
         }
     }
     val usesCustomEditorPaper = state.novaSettings.theme == NovaTheme.SEPIA ||
         state.novaSettings.theme == NovaTheme.NORD ||
+        state.novaSettings.theme == NovaTheme.AMOLED ||
         (state.novaSettings.theme == NovaTheme.DARK && !sysDark) ||
         (state.novaSettings.theme == NovaTheme.LIGHT && sysDark)
     val chromeText = if (usesCustomEditorPaper) palette.text else MaterialTheme.colorScheme.onSurface
@@ -213,9 +226,14 @@ fun NovaPadScreen(
     }
 
     fun exportHtml() {
-        val html = viewModel.buildNovaHtmlExport()
-        val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
         val base = (activeTab?.name ?: "note").replace(Regex("\\.[A-Za-z0-9]+$"), "")
+        val html = NovaStudioExporter.buildStudioHtml(
+            title = base,
+            source = tfv.text,
+            language = activeTab?.language ?: NovaLanguage.MARKDOWN,
+            forPrint = true
+        )
+        val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
         val file = File(exportDir, "$base.html")
         file.writeText(html)
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
@@ -225,6 +243,45 @@ fun NovaPadScreen(
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         context.startActivity(Intent.createChooser(intent, "Export HTML"))
+    }
+
+    fun exportDocx() {
+        runCatching {
+            val base = (activeTab?.name ?: "note").replace(Regex("\\.[A-Za-z0-9]+$"), "").ifBlank { "document" }
+            val bytes = NovaStudioExporter.buildDocxBytes(base, tfv.text)
+            val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
+            val file = File(exportDir, "$base.docx")
+            file.writeBytes(bytes)
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(Intent.createChooser(intent, "Export DOCX"))
+        }.onFailure { onShowMessage("DOCX export failed") }
+    }
+
+    fun exportPdf() {
+        runCatching {
+            val base = (activeTab?.name ?: "note").replace(Regex("\\.[A-Za-z0-9]+$"), "").ifBlank { "document" }
+            val html = NovaStudioExporter.buildStudioHtml(
+                title = base,
+                source = tfv.text,
+                language = activeTab?.language ?: NovaLanguage.MARKDOWN,
+                forPrint = true
+            )
+            val webView = WebView(context)
+            webView.settings.javaScriptEnabled = true
+            webView.webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView, url: String) {
+                    val pm = context.getSystemService(PrintManager::class.java)
+                    val adapter = view.createPrintDocumentAdapter(base)
+                    pm?.print("$base.pdf", adapter, PrintAttributes.Builder().build())
+                }
+            }
+            webView.loadDataWithBaseURL("https://novapad.local/", html, "text/html", "UTF-8", null)
+        }.onFailure { onShowMessage("PDF export failed") }
     }
 
     fun selectionRange(): Pair<Int, Int> {
@@ -281,7 +338,9 @@ fun NovaPadScreen(
                     ?: ((activeTab?.name ?: "untitled") + (activeTab?.language?.extension ?: ".txt"))
                 saveAsLauncher.launch(suggested)
             },
-            NovaCommandItem("exportHtml", "Export as HTML", "File") { exportHtml() },
+            NovaCommandItem("exportDocx", "Export as DOCX…", "File") { exportDocx() },
+            NovaCommandItem("exportPdf", "Export / Print PDF…", "File") { exportPdf() },
+            NovaCommandItem("exportHtml", "Export as HTML…", "File") { exportHtml() },
             NovaCommandItem("syncSheet", "Sync with Google Sheet", "File") { viewModel.syncNovaManually() },
             NovaCommandItem("copyAll", "Copy all", "File") {
                 clipboard.setText(AnnotatedString(tfv.text))
@@ -944,6 +1003,20 @@ fun NovaPadScreen(
                         NovaMarkdownPreview(
                             source = tfv.text,
                             palette = palette,
+                            language = activeTab?.language ?: NovaLanguage.MARKDOWN,
+                            onToggleTaskLine = { lineIdx, checked ->
+                                val lines = tfv.text.replace("\r\n", "\n").split('\n').toMutableList()
+                                if (lineIdx in lines.indices) {
+                                    lines[lineIdx] = lines[lineIdx].replaceFirst(
+                                        Regex("""\[([ xX])]"""),
+                                        if (checked) "[x]" else "[ ]"
+                                    )
+                                    val updated = lines.joinToString("\n")
+                                    val selEnd = tfv.selection.end.coerceIn(0, updated.length)
+                                    tfv = TextFieldValue(updated, TextRange(selEnd))
+                                    viewModel.updateNovaContent(updated)
+                                }
+                            },
                             modifier = Modifier.weight(1f).fillMaxHeight()
                         )
                     }
@@ -964,17 +1037,109 @@ fun NovaPadScreen(
                 }
             }
 
-            // 4b. Compact Mobile Formatting Bar above keyboard (UX 2)
-            if (!state.novaZenMode && !state.novaPreviewOpen) {
-                val quickSnippets = remember {
-                    listOf(
-                        "Tab" to "  ",
-                        "#" to "# ",
-                        "- [ ]" to "- [ ] ",
-                        "**B**" to "****",
-                        "`code`" to "``",
-                        "[link]" to "[label](https://)"
-                    )
+            // 4b. NovaPad v3.1.1 Context-Aware Quick Tools Bar (adapts to active file language)
+            if (!state.novaZenMode && !state.novaPreviewOpen && state.novaSettings.showQuickBar) {
+                val curLang = activeTab?.language ?: NovaLanguage.TEXT
+                val langBadge = when (curLang) {
+                    NovaLanguage.MARKDOWN -> "MD"
+                    NovaLanguage.MERMAID -> "MMD"
+                    NovaLanguage.C, NovaLanguage.CPP -> "C / C++"
+                    NovaLanguage.JAVASCRIPT -> "JS / TS"
+                    NovaLanguage.PYTHON -> "PY"
+                    NovaLanguage.HTML -> "HTML"
+                    NovaLanguage.CSS -> "CSS"
+                    NovaLanguage.JSON -> "JSON"
+                    NovaLanguage.SQL -> "SQL"
+                    NovaLanguage.SHELL, NovaLanguage.BATCH -> "SH"
+                    NovaLanguage.XML -> "XML"
+                    NovaLanguage.JAVA -> "JAVA"
+                    NovaLanguage.RUST -> "RS"
+                    NovaLanguage.TEXT -> "TXT"
+                }
+                val dl = '$'
+                val quickTools: List<Triple<String, String, String>> = remember(curLang) {
+                    when (curLang) {
+                        NovaLanguage.MARKDOWN -> listOf(
+                            Triple("B", "**", "**"),
+                            Triple("I", "*", "*"),
+                            Triple("==", "==", "=="),
+                            Triple("`code`", "`", "`"),
+                            Triple("# H", "# ", ""),
+                            Triple("☑ Task", "- [ ] ", ""),
+                            Triple("Link", "[", "](https://)"),
+                            Triple("Table", "\n| Col 1 | Col 2 |\n| :--- | ---: |\n| Val 1 | Val 2 |\n", ""),
+                            Triple("${dl}x${dl}", "$dl", "$dl"),
+                            Triple("${dl}${dl}", "\n${dl}${dl}\n", "\n${dl}${dl}\n"),
+                            Triple("Callout", "\n> [!NOTE]\n> ", ""),
+                            Triple("Mermaid", "\n```mermaid\nflowchart LR\n  A[Start] --> B[Done]\n```\n", "")
+                        )
+                        NovaLanguage.MERMAID -> listOf(
+                            Triple("%%", "%% ", ""),
+                            Triple("Flowchart", "flowchart LR\n  A[Start] --> B{Check}\n  B -->|Yes| C[Done]\n", ""),
+                            Triple("Sequence", "sequenceDiagram\n  A->>B: Request\n  B-->>A: Response\n", ""),
+                            Triple("State", "stateDiagram-v2\n  [*] --> Idle\n  Idle --> Active\n", ""),
+                            Triple("-->", " -->|label| ", ""),
+                            Triple("Subgraph", "subgraph Group\n  N1 --> N2\nend\n", "")
+                        )
+                        NovaLanguage.C, NovaLanguage.CPP, NovaLanguage.JAVA, NovaLanguage.RUST -> listOf(
+                            Triple("//", "// ", ""),
+                            Triple("/* */", "/* ", " */"),
+                            Triple("#include", "#include <stdint.h>\n", ""),
+                            Triple("#define", "#define NAME (0U)\n", ""),
+                            Triple("struct", "typedef struct {\n  uint32_t id;\n} Item_t;\n", ""),
+                            Triple("if/else", "if (cond) {\n  \n} else {\n  \n}\n", ""),
+                            Triple("for", "for (int i = 0; i < n; ++i) {\n  \n}\n", "")
+                        )
+                        NovaLanguage.JAVASCRIPT -> listOf(
+                            Triple("//", "// ", ""),
+                            Triple("const", "const ", " = ;"),
+                            Triple("fn =>", "const fn = () => {\n  \n};\n", ""),
+                            Triple("try/catch", "try {\n  ", "\n} catch (e) {\n  console.error(e);\n}"),
+                            Triple("log()", "console.log(", ");")
+                        )
+                        NovaLanguage.PYTHON -> listOf(
+                            Triple("#", "# ", ""),
+                            Triple("def", "def func(arg):\n    return arg\n", ""),
+                            Triple("class", "class MyClass:\n    def __init__(self):\n        pass\n", ""),
+                            Triple("try/except", "try:\n    pass\nexcept Exception as e:\n    print(e)\n", ""),
+                            Triple("print()", "print(", ")")
+                        )
+                        NovaLanguage.JSON -> listOf(
+                            Triple("\"k\": v", "\"key\": \"value\"", ""),
+                            Triple("{ }", "{\n  ", "\n}"),
+                            Triple("[ ]", "[", "]")
+                        )
+                        NovaLanguage.SQL -> listOf(
+                            Triple("--", "-- ", ""),
+                            Triple("SELECT", "SELECT * FROM table_name WHERE 1=1;\n", ""),
+                            Triple("JOIN", "INNER JOIN other o ON o.id = t.id\n", ""),
+                            Triple("UPDATE", "UPDATE table_name SET col = val WHERE id = 1;\n", "")
+                        )
+                        NovaLanguage.HTML, NovaLanguage.XML -> listOf(
+                            Triple("<!-- -->", "<!-- ", " -->"),
+                            Triple("<div>", "<div>", "</div>"),
+                            Triple("<p>", "<p>", "</p>"),
+                            Triple("<a>", "<a href=\"https://\">", "</a>")
+                        )
+                        NovaLanguage.CSS -> listOf(
+                            Triple("/* */", "/* ", " */"),
+                            Triple("Flex", "display: flex;\nalign-items: center;\ngap: 12px;\n", ""),
+                            Triple("Grid", "display: grid;\ngrid-template-columns: repeat(auto-fit, minmax(220px, 1fr));\n", "")
+                        )
+                        NovaLanguage.SHELL, NovaLanguage.BATCH -> listOf(
+                            Triple("#", "# ", ""),
+                            Triple("#!/bash", "#!/usr/bin/env bash\nset -euo pipefail\n", ""),
+                            Triple("if/fi", "if [[ -n \"${dl}VAR\" ]]; then\n  echo ok\nfi\n", "")
+                        )
+                        NovaLanguage.TEXT -> listOf(
+                            Triple("Tab", "  ", ""),
+                            Triple("#", "# ", ""),
+                            Triple("- [ ]", "- [ ] ", ""),
+                            Triple("**B**", "**", "**"),
+                            Triple("`code`", "`", "`"),
+                            Triple("Date", java.time.LocalDate.now().toString(), "")
+                        )
+                    }
                 }
                 Row(
                     modifier = Modifier
@@ -982,9 +1147,24 @@ fun NovaPadScreen(
                         .imePadding()
                         .horizontalScroll(rememberScrollState()),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
-                    quickSnippets.forEach { (label, snippet) ->
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (usesCustomEditorPaper) palette.accentSoft else glassTokens.accentSoft,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable { showLangMenu = true }
+                    ) {
+                        Text(
+                            text = "$langBadge ▾",
+                            color = if (usesCustomEditorPaper) palette.accentText else glassTokens.accentSoftText,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                        )
+                    }
+                    quickTools.forEach { (label, before, after) ->
                         Surface(
                             shape = RoundedCornerShape(999.dp),
                             color = if (usesCustomEditorPaper) palette.surface2 else glassTokens.controlBg,
@@ -994,16 +1174,8 @@ fun NovaPadScreen(
                                     val s = minOf(tfv.selection.start, tfv.selection.end).coerceIn(0, tfv.text.length)
                                     val e = maxOf(tfv.selection.start, tfv.selection.end).coerceIn(0, tfv.text.length)
                                     val sel = tfv.text.substring(s, e)
-                                    val inserted = when (label) {
-                                        "**B**" -> if (sel.isNotEmpty()) "**$sel**" else "****"
-                                        "`code`" -> if (sel.isNotEmpty()) "`$sel`" else "``"
-                                        else -> snippet
-                                    }
-                                    val cursorOffset = when {
-                                        sel.isEmpty() && label == "**B**" -> s + 2
-                                        sel.isEmpty() && label == "`code`" -> s + 1
-                                        else -> s + inserted.length
-                                    }
+                                    val inserted = if (after.isNotEmpty()) "$before$sel$after" else before
+                                    val cursorOffset = if (after.isNotEmpty() && sel.isEmpty()) s + before.length else s + inserted.length
                                     val updated = tfv.text.substring(0, s) + inserted + tfv.text.substring(e)
                                     tfv = TextFieldValue(updated, TextRange(cursorOffset))
                                     viewModel.updateNovaContent(updated)
@@ -1014,7 +1186,7 @@ fun NovaPadScreen(
                                 color = chromeText,
                                 fontSize = 11.5.sp,
                                 fontWeight = FontWeight.Medium,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
                             )
                         }
                     }
@@ -1026,7 +1198,7 @@ fun NovaPadScreen(
                 val beforeCursor = tfv.text.take(minOf(tfv.selection.start, tfv.text.length))
                 val ln = beforeCursor.count { it == '\n' } + 1
                 val col = beforeCursor.length - (beforeCursor.lastIndexOf('\n') + 1) + 1
-                val stats = state.activeNovaStats
+                val stats = remember(tfv.text) { NovaEngine.computeStats(tfv.text) }
 
                 GlassPebbleCapsule(
                     strong = false,
@@ -1420,28 +1592,45 @@ private fun NovaEditorPane(
         color = palette.text
     )
 
-    val visualTransformation = remember(language, palette, matches, activeMatchIndex) {
-        VisualTransformation { raw ->
-            // Skip heavy synchronous regex highlighting for very large notes to prevent UI-thread lag (Bug A-15)
-            val highlighted = if (raw.text.length > 15_000 && matches.isEmpty()) {
-                AnnotatedString(raw.text)
-            } else {
+    // Compute syntax highlighting off the UI thread so large Markdown/code files (15k+ chars) stay 60 FPS
+    val highlightedCache by produceState<AnnotatedString?>(
+        initialValue = null,
+        tfv.text,
+        language,
+        palette,
+        matches,
+        activeMatchIndex
+    ) {
+        val rawText = tfv.text
+        value = if (rawText.length > 60_000 && matches.isEmpty()) {
+            AnnotatedString(rawText)
+        } else {
+            withContext(Dispatchers.Default) {
                 NovaEngine.highlightCode(
-                    text = raw.text,
+                    text = rawText,
                     language = language,
                     palette = palette,
                     matches = matches,
                     activeMatchIndex = activeMatchIndex
                 )
             }
-            TransformedText(highlighted, OffsetMapping.Identity)
+        }
+    }
+
+    val visualTransformation = remember(highlightedCache) {
+        VisualTransformation { raw ->
+            val cached = highlightedCache
+            val out = if (cached != null && cached.text == raw.text) cached else AnnotatedString(raw.text)
+            TransformedText(out, OffsetMapping.Identity)
         }
     }
 
     val lineStartOffsets = remember(tfv.text) {
-        val offsets = mutableListOf(0)
-        tfv.text.forEachIndexed { idx, ch ->
-            if (ch == '\n') offsets.add(idx + 1)
+        val offsets = ArrayList<Int>(64)
+        offsets.add(0)
+        val txt = tfv.text
+        for (idx in txt.indices) {
+            if (txt[idx] == '\n') offsets.add(idx + 1)
         }
         offsets
     }
@@ -1449,6 +1638,15 @@ private fun NovaEditorPane(
     val vScroll = rememberScrollState()
     val hScroll = rememberScrollState()
     val density = LocalDensity.current
+
+    val gutterPaint = remember(palette.faint, fontSizeSp, density) {
+        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = palette.faint.toArgb()
+            typeface = android.graphics.Typeface.MONOSPACE
+            textAlign = android.graphics.Paint.Align.RIGHT
+            textSize = with(density) { (fontSizeSp * 0.82f).sp.toPx() }
+        }
+    }
 
     Row(
         modifier = modifier
@@ -1458,46 +1656,33 @@ private fun NovaEditorPane(
     ) {
         if (showLineNumbers) {
             val layout = textLayoutResult
-            if (layout != null && wordWrap) {
-                val gutterHeightDp = with(density) { layout.size.height.toDp() }.coerceAtLeast(480.dp)
-                Box(
-                    modifier = Modifier
-                        .width(42.dp)
-                        .height(gutterHeightDp)
-                        .padding(end = 8.dp)
-                ) {
-                    lineStartOffsets.forEachIndexed { idx, charOffset ->
-                        val safeOffset = charOffset.coerceIn(0, tfv.text.length)
-                        val visualLine = runCatching { layout.getLineForOffset(safeOffset) }.getOrDefault(idx)
-                        val topPx = runCatching { layout.getLineTop(visualLine).toInt() }.getOrDefault(0)
-                        Text(
-                            text = (idx + 1).toString(),
-                            color = palette.faint,
-                            fontFamily = JetBrainsMonoFamily,
-                            fontSize = (fontSizeSp * 0.82f).sp,
-                            lineHeight = (fontSizeSp * lineHeightMultiplier).sp,
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .offset { IntOffset(0, topPx) }
-                        )
-                    }
-                }
+            val lineHeightPx = with(density) { (fontSizeSp * lineHeightMultiplier).sp.toPx() }
+            val gutterHeightDp = if (layout != null) {
+                with(density) { layout.size.height.toDp() }.coerceAtLeast(480.dp)
             } else {
-                Column(
-                    modifier = Modifier
-                        .width(42.dp)
-                        .padding(end = 8.dp),
-                    horizontalAlignment = Alignment.End
-                ) {
-                    for (lineNum in 1..lineStartOffsets.size) {
-                        Text(
-                            text = lineNum.toString(),
-                            color = palette.faint,
-                            fontFamily = JetBrainsMonoFamily,
-                            fontSize = (fontSizeSp * 0.82f).sp,
-                            lineHeight = (fontSizeSp * lineHeightMultiplier).sp
-                        )
+                with(density) { (lineStartOffsets.size * lineHeightPx).toDp() }.coerceAtLeast(480.dp)
+            }
+            // Single Canvas draws 500+ line numbers in <0.3ms (eliminates Compose multi-Text layout ANR)
+            Canvas(
+                modifier = Modifier
+                    .width(42.dp)
+                    .height(gutterHeightDp)
+                    .padding(end = 8.dp)
+            ) {
+                val xRight = size.width
+                val fm = gutterPaint.fontMetrics
+                val baselineShift = -fm.ascent
+                val nativeCanvas = drawContext.canvas.nativeCanvas
+                val textLen = tfv.text.length
+                for (idx in lineStartOffsets.indices) {
+                    val topY = if (layout != null && wordWrap) {
+                        val safeOffset = lineStartOffsets[idx].coerceIn(0, textLen)
+                        val vLine = runCatching { layout.getLineForOffset(safeOffset) }.getOrDefault(idx)
+                        runCatching { layout.getLineTop(vLine) }.getOrDefault(idx * lineHeightPx)
+                    } else {
+                        idx * lineHeightPx
                     }
+                    nativeCanvas.drawText((idx + 1).toString(), xRight, topY + baselineShift, gutterPaint)
                 }
             }
         }

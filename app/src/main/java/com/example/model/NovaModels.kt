@@ -11,6 +11,7 @@ enum class NovaLanguage(
 ) {
     TEXT("text", "Plain text", ".txt", "#"),
     MARKDOWN("markdown", "Markdown", ".md", ">"),
+    MERMAID("mermaid", "Mermaid", ".mmd", "%%"),
     JAVASCRIPT("javascript", "JavaScript", ".js", "//"),
     PYTHON("python", "Python", ".py", "#"),
     C("c", "C", ".c", "//"),
@@ -32,8 +33,9 @@ enum class NovaLanguage(
         fun fromFileName(name: String): NovaLanguage {
             val ext = name.substringAfterLast('.', "").lowercase()
             return when (ext) {
-                "js", "mjs", "ts", "jsx" -> JAVASCRIPT
+                "js", "mjs", "ts", "jsx", "tsx" -> JAVASCRIPT
                 "md", "markdown" -> MARKDOWN
+                "mmd", "mermaid" -> MERMAID
                 "html", "htm" -> HTML
                 "css" -> CSS
                 "py" -> PYTHON
@@ -43,7 +45,7 @@ enum class NovaLanguage(
                 "sh", "bash", "zsh" -> SHELL
                 "c", "h" -> C
                 "cpp", "cc", "cxx", "hpp" -> CPP
-                "java", "kt", "cs" -> JAVA
+                "java", "kt", "kts", "cs" -> JAVA
                 "bat", "cmd" -> BATCH
                 "xml", "svg" -> XML
                 else -> TEXT
@@ -56,6 +58,7 @@ enum class NovaTheme(val label: String) {
     SYSTEM("System"),
     LIGHT("Light"),
     DARK("Dark"),
+    AMOLED("AMOLED Black"),
     SEPIA("Sepia"),
     NORD("Nord")
 }
@@ -91,6 +94,7 @@ data class NovaSettings(
     val wordWrap: Boolean = true,
     val showLineNumbers: Boolean = true,
     val highlightCurrentLine: Boolean = true,
+    val showQuickBar: Boolean = true,
     val autoSaveDelayMs: Long = 1000L
 )
 

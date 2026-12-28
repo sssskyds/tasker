@@ -139,6 +139,7 @@ object NovaEngine {
             when (language) {
                 NovaLanguage.TEXT -> Unit
                 NovaLanguage.MARKDOWN -> applyMarkdownHighlight(text, builder, palette)
+                NovaLanguage.MERMAID -> applyMermaidHighlight(text, builder, palette)
                 NovaLanguage.HTML, NovaLanguage.XML -> applyMarkupHighlight(text, builder, palette)
                 NovaLanguage.CSS -> applyCssHighlight(text, builder, palette)
                 else -> applyClikeHighlight(text, language, builder, palette)
@@ -156,6 +157,22 @@ object NovaEngine {
             }
         }
         return builder.toAnnotatedString()
+    }
+
+    private fun applyMermaidHighlight(text: String, builder: AnnotatedString.Builder, p: NovaPalette) {
+        val kw = Regex("""\b(graph|flowchart|sequenceDiagram|classDiagram|stateDiagram|stateDiagram-v2|erDiagram|gantt|pie|gitGraph|mindmap|timeline|subgraph|end|participant|actor|loop|alt|else|opt|par|and|rect|note|classDef|class|style|direction|TB|TD|BT|RL|LR)\b""")
+        kw.findAll(text).forEach { m ->
+            builder.addStyle(SpanStyle(color = p.tokKey, fontWeight = FontWeight.SemiBold), m.range.first, m.range.last + 1)
+        }
+        Regex("""(-->|==>|-.->|---|===|--x|--o|<-->|:::)""").findAll(text).forEach { m ->
+            builder.addStyle(SpanStyle(color = p.tokPunc, fontWeight = FontWeight.Bold), m.range.first, m.range.last + 1)
+        }
+        Regex(""""[^"\n]*"|'[^'\n]*'""").findAll(text).forEach { m ->
+            builder.addStyle(SpanStyle(color = p.tokStr), m.range.first, m.range.last + 1)
+        }
+        Regex("""%%[^\n]*""").findAll(text).forEach { m ->
+            builder.addStyle(SpanStyle(color = p.tokCom, fontStyle = FontStyle.Italic), m.range.first, m.range.last + 1)
+        }
     }
 
     private fun applyMarkdownHighlight(text: String, builder: AnnotatedString.Builder, p: NovaPalette) {

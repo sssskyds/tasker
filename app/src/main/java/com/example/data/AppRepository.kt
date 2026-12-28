@@ -19,7 +19,6 @@ import com.example.model.TaskItem
 import com.example.model.TrashedTask
 import com.example.model.VersionSnapshot
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -52,9 +51,6 @@ class AppRepository(
     val snapshotsFlow: Flow<List<VersionSnapshot>> = dao.observeSnapshots().map { list -> list.map { it.toModel() } }
     val novaTabsFlow: Flow<List<NovaTab>> = dao.observeNovaTabs().map { list -> list.map { it.toModel() } }
     val preferencesFlow: Flow<StoredAppPreferences> = prefs.preferencesFlow
-
-    /** The tasks as stored right now (the UI state can lag behind or be empty while starting). */
-    suspend fun currentTasks(): List<TaskItem> = tasksFlow.first()
 
     suspend fun saveTasksLocally(tasks: List<TaskItem>) {
         dao.replaceAllTasks(tasks.mapIndexed { idx, t -> TaskEntity.fromModel(t, idx) })

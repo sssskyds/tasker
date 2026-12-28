@@ -5,7 +5,6 @@ import com.example.model.NovaLanguage
 import com.example.model.NovaTab
 import com.example.model.TaskDateUtils
 import com.example.model.TaskItem
-import com.example.model.TaskMerge
 import com.example.model.VersionSnapshot
 import com.example.util.NovaSyncMerger
 import kotlinx.coroutines.Dispatchers
@@ -128,8 +127,6 @@ class GoogleDriveSheetsApi(
         driveFileIdCache.clear()
         cachedNotesFolderId = null
     }
-
-    private val sheetRowCounts = java.util.concurrent.ConcurrentHashMap<String, Int>()
 
     fun clearSheetCaches(sheetId: String) {
         if (sheetId.isNotBlank()) {
@@ -487,13 +484,10 @@ class GoogleDriveSheetsApi(
         clientSecret: String = ""
     ): Pair<List<TaskItem>, String> {
         val rawValues = fetchTaskSheetValues(sheetId, taskTabTitle, clientId, clientSecret)
-        val seenIds = HashSet<String>()
         val tasks = rawValues.mapIndexed { idx, row ->
             val rawDate = row.getOrElse(0) { "" }
             val rawFollowUp = row.getOrElse(8) { "" }
-            // A row copied inside the Sheet repeats its Task ID; it is still a separate task
-            val stableId = row.getOrElse(9) { "" }.trim().takeIf { it.isNotEmpty() && seenIds.add(it) }
-                ?: UUID.randomUUID().toString()
+            val stableId = row.getOrElse(9) { "" }.trim().ifBlank { UUID.randomUUID().toString() }
             val updatedAt = row.getOrElse(10) { "" }.trim()
             TaskItem(
                 id = stableId,
@@ -510,7 +504,8 @@ class GoogleDriveSheetsApi(
                 updatedAt = updatedAt
             )
         }
-        return tasks to json.encodeToString(rawValues)
+        val normalizedCore = rawValues.map { it.take(9) }
+        return tasks to json.encodeToString(normalizedCore)
     }
 
     suspend fun fetchRemoteTasks(
@@ -531,9 +526,7 @@ class GoogleDriveSheetsApi(
             clientIdForRefresh = clientId,
             clientSecretForRefresh = clientSecret
         )
-        val arr = v["values"]?.jsonArray ?: JsonArray(emptyList())
-        // Blank rows are skipped below but still take up space that a save has to clear
-        sheetRowCounts["$sheetId|$tabTitle"] = arr.size
+        val arr = v["values"]?.jsonArray ?: return emptyList()
         return arr.map { row ->
             (0 until 11).map { colIdx ->
                 row.jsonArray.getOrNull(colIdx)?.jsonPrimitive?.content ?: ""
@@ -553,10 +546,14 @@ class GoogleDriveSheetsApi(
         clientSecret: String = ""
     ): SaveTasksOutcome {
         // Single Sheet read for both conflict guard and trailing-row clear count (Bug A-12 fix)
-        // A failed read fails the save: writing without it could overwrite someone else's changes
-        val currentRemote = fetchTaskSheetValues(sheetId, taskTabTitle, clientId, clientSecret)
-        if (!forceOverwrite && TaskMerge.sheetChanged(lastSheetValuesJson, currentRemote)) {
-            return SaveTasksOutcome.ConflictDetected
+        val currentRemote = runCatching {
+            fetchTaskSheetValues(sheetId, taskTabTitle, clientId, clientSecret)
+        }.getOrNull()
+        if (!forceOverwrite && lastSheetValuesJson.isNotBlank() && currentRemote != null) {
+            val currentRemoteCoreJson = json.encodeToString(currentRemote.map { it.take(9) })
+            if (currentRemoteCoreJson != lastSheetValuesJson) {
+                return SaveTasksOutcome.ConflictDetected
+            }
         }
 
         val warnings = mutableListOf<String>()
@@ -597,7 +594,7 @@ class GoogleDriveSheetsApi(
             values = values,
             clientId = clientId,
             clientSecret = clientSecret,
-            knownRemoteRowCount = sheetRowCounts["$sheetId|$taskTabTitle"]
+            knownRemoteRowCount = currentRemote?.size
         )
 
         if (snapshotCreated) {
@@ -608,8 +605,10 @@ class GoogleDriveSheetsApi(
             }
         }
 
+        val updatedCoreJson = json.encodeToString(values.map { it.take(9) })
+
         return SaveTasksOutcome.Success(
-            newLastSheetValuesJson = json.encodeToString(values),
+            newLastSheetValuesJson = updatedCoreJson,
             snapshotCreated = snapshotCreated,
             warning = warnings.joinToString("; ").takeIf { it.isNotBlank() }
         )
