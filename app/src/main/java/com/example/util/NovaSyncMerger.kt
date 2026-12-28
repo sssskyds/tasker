@@ -52,7 +52,7 @@ object NovaSyncMerger {
     const val NOTE_CELL_LIMIT = 45_000
     private val CHUNK_SUFFIX_RE = Regex("^(.*?)__part(\\d+)of(\\d+)$")
     private val CONFLICT_BLOCK_RE = Regex(
-        "(?m)^<<<<<<<[^\n]*\n([\s\S]*?)^=======\n([\s\S]*?)^>>>>>>>[^\n]*(?:\n|$)"
+        "(?m)^<<<<<<<[^\n]*\n([\\s\\S]*?)^=======\n([\\s\\S]*?)^>>>>>>>[^\n]*(?:\n|$)"
     )
     private val WEB_WELCOME_PREFIX = "# Welcome to NovaPad"
 
@@ -157,7 +157,9 @@ object NovaSyncMerger {
             val parts = mutableListOf<String>()
             var i = 0
             while (i < content.length) {
-                val end = (i + cellLimit).coerceAtMost(content.length)
+                var end = (i + cellLimit).coerceAtMost(content.length)
+                // Never cut an emoji (surrogate pair) in half: Sheets would store two broken characters
+                if (end < content.length && end - i > 1 && content[end - 1].isHighSurrogate()) end -= 1
                 parts.add(content.substring(i, end))
                 i = end
             }

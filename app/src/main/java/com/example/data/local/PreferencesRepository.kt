@@ -45,6 +45,8 @@ data class StoredAppPreferences(
     val choiceLists: ChoiceLists = ChoiceLists(),
     val filterPresets: List<FilterPreset> = emptyList(),
     val lastSyncedSheetValuesJson: String = "",
+    /** Task changes on this phone that are not in the connected Sheet yet. */
+    val hasUnsyncedTasks: Boolean = false,
     val novaActiveTabIndex: Int = 0,
     val novaUntitledSeq: Int = 1,
     val novaSettings: NovaSettings = NovaSettings(),
@@ -73,6 +75,7 @@ class PreferencesRepository(
         val CHOICE_LISTS_JSON = stringPreferencesKey("choice_lists_json")
         val FILTER_PRESETS_JSON = stringPreferencesKey("filter_presets_json")
         val LAST_SHEET_VALUES_JSON = stringPreferencesKey("last_sheet_values_json")
+        val UNSYNCED_TASKS = booleanPreferencesKey("unsynced_tasks")
         val NOVA_ACTIVE_TAB = intPreferencesKey("nova_active_tab")
         val NOVA_UNTITLED_SEQ = intPreferencesKey("nova_untitled_seq")
         val NOVA_THEME = stringPreferencesKey("nova_theme")
@@ -83,6 +86,7 @@ class PreferencesRepository(
         val NOVA_WRAP = booleanPreferencesKey("nova_wrap")
         val NOVA_GUTTER = booleanPreferencesKey("nova_gutter")
         val NOVA_CUR_LINE = booleanPreferencesKey("nova_cur_line")
+        val NOVA_QUICK_BAR = booleanPreferencesKey("nova_quick_bar")
         val NOVA_AS_DELAY = longPreferencesKey("nova_as_delay")
         val NOVA_SYNC_META_JSON = stringPreferencesKey("nova_sync_meta_json")
     }
@@ -143,6 +147,7 @@ class PreferencesRepository(
             choiceLists = lists,
             filterPresets = presets,
             lastSyncedSheetValuesJson = prefs[Keys.LAST_SHEET_VALUES_JSON] ?: "",
+            hasUnsyncedTasks = prefs[Keys.UNSYNCED_TASKS] ?: false,
             novaActiveTabIndex = prefs[Keys.NOVA_ACTIVE_TAB] ?: 0,
             novaUntitledSeq = prefs[Keys.NOVA_UNTITLED_SEQ] ?: 1,
             novaSettings = NovaSettings(
@@ -158,6 +163,7 @@ class PreferencesRepository(
                 wordWrap = prefs[Keys.NOVA_WRAP] ?: true,
                 showLineNumbers = prefs[Keys.NOVA_GUTTER] ?: true,
                 highlightCurrentLine = prefs[Keys.NOVA_CUR_LINE] ?: true,
+                showQuickBar = prefs[Keys.NOVA_QUICK_BAR] ?: true,
                 autoSaveDelayMs = prefs[Keys.NOVA_AS_DELAY] ?: 1000L
             ),
             novaSyncMeta = prefs[Keys.NOVA_SYNC_META_JSON]?.takeIf { it.isNotBlank() }?.let { raw ->
@@ -269,6 +275,10 @@ class PreferencesRepository(
         context.dataStore.edit { it[Keys.FILTER_PRESETS_JSON] = json.encodeToString(presets) }
     }
 
+    suspend fun setHasUnsyncedTasks(unsynced: Boolean) {
+        context.dataStore.edit { it[Keys.UNSYNCED_TASKS] = unsynced }
+    }
+
     suspend fun saveLastSheetValuesJson(valuesJson: String) {
         context.dataStore.edit { it[Keys.LAST_SHEET_VALUES_JSON] = valuesJson }
     }
@@ -285,6 +295,7 @@ class PreferencesRepository(
             it[Keys.NOVA_WRAP] = settings.wordWrap
             it[Keys.NOVA_GUTTER] = settings.showLineNumbers
             it[Keys.NOVA_CUR_LINE] = settings.highlightCurrentLine
+            it[Keys.NOVA_QUICK_BAR] = settings.showQuickBar
             it[Keys.NOVA_AS_DELAY] = settings.autoSaveDelayMs
         }
     }

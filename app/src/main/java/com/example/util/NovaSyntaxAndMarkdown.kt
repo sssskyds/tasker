@@ -159,6 +159,27 @@ object NovaEngine {
         return builder.toAnnotatedString()
     }
 
+    /** Moves the colours of [old] onto [newText], leaving only the edited part uncoloured. */
+    fun carryHighlight(old: AnnotatedString, newText: String): AnnotatedString {
+        if (old.text == newText) return old
+        val oldText = old.text
+        val shorter = minOf(oldText.length, newText.length)
+        var prefix = 0
+        while (prefix < shorter && oldText[prefix] == newText[prefix]) prefix++
+        var suffix = 0
+        while (suffix < shorter - prefix &&
+            oldText[oldText.length - 1 - suffix] == newText[newText.length - 1 - suffix]
+        ) suffix++
+        val oldTail = oldText.length - suffix
+        val shift = newText.length - oldText.length
+        val spans = old.spanStyles.mapNotNull { span ->
+            val start = if (span.start < oldTail) minOf(span.start, prefix) else span.start + shift
+            val end = if (span.end <= prefix) span.end else if (span.end >= oldTail) span.end + shift else prefix
+            if (start < end) AnnotatedString.Range(span.item, start, end) else null
+        }
+        return AnnotatedString(newText, spans)
+    }
+
     private fun applyMermaidHighlight(text: String, builder: AnnotatedString.Builder, p: NovaPalette) {
         val kw = Regex("""\b(graph|flowchart|sequenceDiagram|classDiagram|stateDiagram|stateDiagram-v2|erDiagram|gantt|pie|gitGraph|mindmap|timeline|subgraph|end|participant|actor|loop|alt|else|opt|par|and|rect|note|classDef|class|style|direction|TB|TD|BT|RL|LR)\b""")
         kw.findAll(text).forEach { m ->

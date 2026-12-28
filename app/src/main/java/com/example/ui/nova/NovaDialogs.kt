@@ -204,6 +204,11 @@ fun NovaSettingsDialog(
                     checked = settings.highlightCurrentLine,
                     onCheckedChange = { onUpdate(settings.copy(highlightCurrentLine = it)) }
                 )
+                ToggleRow(
+                    label = "Quick Tools bar",
+                    checked = settings.showQuickBar,
+                    onCheckedChange = { onUpdate(settings.copy(showQuickBar = it)) }
+                )
                 OutlinedButton(
                     onClick = { confirmReset = true },
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),

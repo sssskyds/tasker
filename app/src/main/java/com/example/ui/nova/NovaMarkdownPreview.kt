@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -65,6 +66,7 @@ fun NovaMarkdownPreview(
     }
 
     val bgArgb = palette.bg.toArgb()
+    val scrollToRestore = remember { intArrayOf(0) }
 
     AndroidView(
         modifier = modifier
@@ -90,6 +92,8 @@ fun NovaMarkdownPreview(
                         @JavascriptInterface
                         fun toggleTask(lineIndex: Int, checked: Boolean) {
                             mainHandler.post {
+                                // The page already shows the new tick, so the matching document needs no reload
+                                (tag as? String)?.let { tag = NovaStudioExporter.withTaskToggled(it, lineIndex, checked) }
                                 latestToggle?.invoke(lineIndex, checked)
                             }
                         }
@@ -97,6 +101,14 @@ fun NovaMarkdownPreview(
                     "NovaBridge"
                 )
                 webViewClient = object : WebViewClient() {
+                    override fun onPageCommitVisible(view: WebView, url: String) = restoreScroll(view)
+
+                    override fun onPageFinished(view: WebView, url: String) = restoreScroll(view)
+
+                    private fun restoreScroll(view: WebView) {
+                        if (scrollToRestore[0] > 0) view.scrollTo(0, scrollToRestore[0])
+                    }
+
                     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                         val url = request.url?.toString().orEmpty()
                         if (url.startsWith("https://novapad.local/") || url.startsWith("#")) {
@@ -117,6 +129,7 @@ fun NovaMarkdownPreview(
             webView.setBackgroundColor(bgArgb)
             val doc = htmlDoc
             if (doc != null && webView.tag != doc) {
+                if (webView.tag != null) scrollToRestore[0] = webView.scrollY
                 webView.tag = doc
                 webView.loadDataWithBaseURL("https://novapad.local/", doc, "text/html", "UTF-8", null)
             }
@@ -148,7 +161,9 @@ object NovaStudioExporter {
 
     private val RE_INLINE_CODE = Regex("""`([^`]+)`""")
     private val RE_INLINE_DISPLAY_MATH = Regex("""\$\$([^\n$]+?)\$\$""")
-    private val RE_INLINE_MATH = Regex("""\$([^\s$\n][^$\n]*?)\$""")
+    // As in Pandoc: no space inside the dollar signs and no digit after them, so "$5 and $10" is text
+    private const val INLINE_MATH = """(?<!\$)\$(?![\s$])([^$\n]*?[^\s$])\$(?![\d$])"""
+    private val RE_INLINE_MATH = Regex(INLINE_MATH)
     private val RE_KBD = Regex("""&lt;kbd&gt;([^&<]+)&lt;/kbd&gt;""", RegexOption.IGNORE_CASE)
     private val RE_HIGHLIGHT = Regex("""==([^=\n]+)==""")
     private val RE_STRIKE = Regex("""~~([^~]+)~~""")
@@ -158,9 +173,14 @@ object NovaStudioExporter {
     private val RE_SUP = Regex("""\^([^^\s]+)\^""")
     private val RE_SUB = Regex("""(?<!~)~([^~\s]+)~(?!~)""")
     private val RE_LINK = Regex("""\[([^\]]+)]\((https?://[^)\s]+|mailto:[^)\s]+|#[^)\s]+)\)""")
+    private val RE_WEB_LINK = Regex("""(https?://|mailto:)\S+""", RegexOption.IGNORE_CASE)
     private val RE_FN_REF = Regex("""\[\^([^\]]+)]""")
     private val RE_CODE_PH = Regex("""\u0000(\d+)\u0000""")
     private val RE_MATH_PH = Regex("""\u0001(\d+)\u0001""")
+    private val RE_LINK_PH = Regex("""\u0002(\d+)\u0002""")
+    private val RE_CONTROL = Regex("""[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]""")
+    private val RE_TASK_LINE = Regex("""^(\s*(?:[-*+]|\d+\.)\s+)\[[ xX]](?=\s)""")
+    private val RE_LATEX_COMMAND = Regex("""\\([A-Za-z]+|[,;])""")
 
     private val EMOJIS = mapOf(
         ":zap:" to "\u26A1",
@@ -191,7 +211,31 @@ object NovaStudioExporter {
         .replace(">", "&gt;")
         .replace("\"", "&quot;")
 
-    private fun escXml(s: String): String = s
+    private fun unescHtml(s: String): String = s
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
+
+    /** Sets the checkbox on one line of a note, or returns the note unchanged if that line has none. */
+    fun toggleTaskLine(source: String, lineIndex: Int, checked: Boolean): String {
+        val lines = source.replace("\r\n", "\n").replace("\r", "\n").split('\n').toMutableList()
+        val line = lines.getOrNull(lineIndex) ?: return source
+        val match = RE_TASK_LINE.find(line) ?: return source
+        lines[lineIndex] = match.groupValues[1] + (if (checked) "[x]" else "[ ]") + line.substring(match.range.last + 1)
+        return lines.joinToString("\n")
+    }
+
+    private fun taskInput(lineIndex: Int, checked: Boolean): String =
+        "<input type=\"checkbox\" class=\"md-task\"${if (checked) " checked" else ""}" +
+            " onchange=\"if(window.NovaBridge)window.NovaBridge.toggleTask($lineIndex,this.checked)\">"
+
+    /** The preview document as it looks after the user ticked or unticked a box in it. */
+    fun withTaskToggled(doc: String, lineIndex: Int, checked: Boolean): String =
+        doc.replace(taskInput(lineIndex, !checked), taskInput(lineIndex, checked))
+
+    // Control characters are not allowed in XML at all; Word would refuse the file
+    private fun escXml(s: String): String = RE_CONTROL.replace(s, "")
         .replace("&", "&amp;")
         .replace("<", "&lt;")
         .replace(">", "&gt;")
@@ -235,9 +279,12 @@ object NovaStudioExporter {
             """
             <script>
             (function(){
+              // Printing waits until this is back to 0, so that diagrams and maths are drawn
+              window.novaPending = ${listOf(hasMath, hasMermaid).count { it }};
+              function done(){ window.novaPending--; }
               function loadScript(src, onload){
                 var s = document.createElement('script');
-                s.src = src; s.async = true; s.onload = onload;
+                s.src = src; s.async = true; s.onload = onload; s.onerror = done;
                 document.body.appendChild(s);
               }
               ${if (hasMath) """
@@ -246,19 +293,20 @@ object NovaStudioExporter {
               lk.href = 'https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css';
               document.head.appendChild(lk);
               loadScript('https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js', function(){
-                if (!window.katex) return;
+                if (!window.katex) return done();
                 document.querySelectorAll('.math[data-tex]').forEach(function(el){
                   try { katex.render(el.dataset.tex, el, { displayMode: el.dataset.disp === '1', throwOnError: false, strict: false }); } catch(_) {}
                 });
+                (document.fonts ? document.fonts.ready : Promise.resolve()).then(done, done);
               });
               """ else ""}
               ${if (hasMermaid) """
               loadScript('https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js', function(){
-                if (!window.mermaid) return;
+                if (!window.mermaid) return done();
                 try {
                   mermaid.initialize({ securityLevel: 'strict', startOnLoad: false, theme: '$mTheme' });
-                  mermaid.run({ querySelector: '.mermaid' }).catch(function(){});
-                } catch(_) {}
+                  mermaid.run({ querySelector: '.mermaid' }).then(done, done);
+                } catch(_) { done(); }
               });
               """ else ""}
             })();
@@ -333,20 +381,26 @@ $asyncEnhancer
     }
 
     private fun renderInline(raw: String, footnotes: Map<String, String>): String {
-        var s = escHtml(raw)
+        var s = escHtml(RE_CONTROL.replace(raw, ""))
         val codes = mutableListOf<String>()
         s = RE_INLINE_CODE.replace(s) { m ->
             codes.add(m.groupValues[1])
             "\u0000${codes.size - 1}\u0000"
         }
+        // Set link addresses aside so that no other formatting can end up inside them
+        val links = mutableListOf<String>()
+        s = RE_LINK.replace(s) { m ->
+            links.add(m.groupValues[2])
+            "\u0002${links.size - 1}\u0002${m.groupValues[1]}\u0003"
+        }
         val maths = mutableListOf<String>()
         s = RE_INLINE_DISPLAY_MATH.replace(s) { m ->
-            val tex = m.groupValues[1].trim()
+            val tex = unescHtml(m.groupValues[1]).trim()
             maths.add("<span class=\"math math-display\" data-tex=\"${escHtml(tex)}\" data-disp=\"1\">${escHtml(latexToUnicode(tex))}</span>")
             "\u0001${maths.size - 1}\u0001"
         }
         s = RE_INLINE_MATH.replace(s) { m ->
-            val tex = m.groupValues[1].trim()
+            val tex = unescHtml(m.groupValues[1]).trim()
             maths.add("<span class=\"math\" data-tex=\"${escHtml(tex)}\" data-disp=\"0\">${escHtml(latexToUnicode(tex))}</span>")
             "\u0001${maths.size - 1}\u0001"
         }
@@ -358,7 +412,6 @@ $asyncEnhancer
         s = RE_ITALIC.replace(s, "<em>$1</em>")
         s = RE_SUP.replace(s, "<sup>$1</sup>")
         s = RE_SUB.replace(s, "<sub>$1</sub>")
-        s = RE_LINK.replace(s, "<a href=\"$2\">$1</a>")
         if (footnotes.isNotEmpty()) {
             s = RE_FN_REF.replace(s) { m ->
                 val id = m.groupValues[1]
@@ -371,6 +424,9 @@ $asyncEnhancer
         }
         if (maths.isNotEmpty()) {
             s = RE_MATH_PH.replace(s) { maths[it.groupValues[1].toInt()] }
+        }
+        if (links.isNotEmpty()) {
+            s = RE_LINK_PH.replace(s) { "<a href=\"${links[it.groupValues[1].toInt()]}\">" }.replace("\u0003", "</a>")
         }
         return s
     }
@@ -404,7 +460,8 @@ $asyncEnhancer
             val l = rawLines[k]
             val fn = if (depth == 0) RE_FN_DEF.matchEntire(l) else null
             if (fn != null) {
-                footnotes[fn.groupValues[1]] = fn.groupValues[2]
+                // Escaped here because the name is written into id and href attributes
+                footnotes[escHtml(fn.groupValues[1])] = fn.groupValues[2]
             } else {
                 lines.add(SrcLine(l, k))
             }
@@ -548,12 +605,14 @@ $asyncEnhancer
                     i++
                     val task = RE_TASK_ITEM.matchEntire(body)
                     if (task != null) {
-                        val chk = if (task.groupValues[1] != " ") " checked" else ""
+                        val checked = task.groupValues[1] != " "
                         val styleAttr = if (indentPx > 0) " style=\"padding-left:${indentPx}px\"" else ""
-                        val handler = if (interactive && depth == 0) {
-                            " onchange=\"if(window.NovaBridge)window.NovaBridge.toggleTask(${itemLine.origIdx},this.checked)\""
-                        } else " disabled"
-                        out.append("<li class=\"task-item\"$styleAttr><input type=\"checkbox\" class=\"md-task\"$chk$handler><span>${renderInline(task.groupValues[2], footnotes)}</span></li>")
+                        val input = if (interactive && depth == 0) {
+                            taskInput(itemLine.origIdx, checked)
+                        } else {
+                            "<input type=\"checkbox\" class=\"md-task\"${if (checked) " checked" else ""} disabled>"
+                        }
+                        out.append("<li class=\"task-item\"$styleAttr>$input<span>${renderInline(task.groupValues[2], footnotes)}</span></li>")
                     } else {
                         val styleAttr = if (indentPx > 0) " style=\"margin-left:${indentPx}px\"" else ""
                         out.append("<li$styleAttr>${renderInline(body, footnotes)}</li>")
@@ -610,19 +669,20 @@ $asyncEnhancer
         repeat(3) {
             s = sqrtRe.replace(s) { m -> "\u221A(${m.groupValues[1]})" }
         }
-        val syms = listOf(
-            "\\infty" to "\u221E", "\\int" to "\u222B", "\\sum" to "\u2211", "\\prod" to "\u220F",
-            "\\pi" to "\u03C0", "\\alpha" to "\u03B1", "\\beta" to "\u03B2", "\\gamma" to "\u03B3",
-            "\\delta" to "\u03B4", "\\Delta" to "\u0394", "\\theta" to "\u03B8", "\\lambda" to "\u03BB",
-            "\\mu" to "\u03BC", "\\sigma" to "\u03C3", "\\omega" to "\u03C9", "\\Omega" to "\u03A9",
-            "\\pm" to "\u00B1", "\\times" to "\u00D7", "\\cdot" to "\u00B7", "\\div" to "\u00F7",
-            "\\leq" to "\u2264", "\\le" to "\u2264", "\\geq" to "\u2265", "\\ge" to "\u2265",
-            "\\neq" to "\u2260", "\\ne" to "\u2260", "\\approx" to "\u2248", "\\rightarrow" to "\u2192",
-            "\\leftarrow" to "\u2190", "\\Rightarrow" to "\u21D2", "\\partial" to "\u2202",
-            "\\," to " ", "\\;" to " ", "\\quad" to "  ", "\\left" to "", "\\right" to ""
-        )
-        syms.forEach { (k, v) -> s = s.replace(k, v) }
         s = Regex("""\\text\{([^{}]*)\}""").replace(s, "$1")
+        val syms = mapOf(
+            "infty" to "\u221E", "int" to "\u222B", "sum" to "\u2211", "prod" to "\u220F",
+            "pi" to "\u03C0", "alpha" to "\u03B1", "beta" to "\u03B2", "gamma" to "\u03B3",
+            "delta" to "\u03B4", "Delta" to "\u0394", "theta" to "\u03B8", "lambda" to "\u03BB",
+            "mu" to "\u03BC", "sigma" to "\u03C3", "omega" to "\u03C9", "Omega" to "\u03A9",
+            "pm" to "\u00B1", "times" to "\u00D7", "cdot" to "\u00B7", "div" to "\u00F7",
+            "leq" to "\u2264", "le" to "\u2264", "geq" to "\u2265", "ge" to "\u2265",
+            "neq" to "\u2260", "ne" to "\u2260", "approx" to "\u2248", "rightarrow" to "\u2192",
+            "leftarrow" to "\u2190", "Rightarrow" to "\u21D2", "partial" to "\u2202",
+            "," to " ", ";" to " ", "quad" to "  ", "left" to "", "right" to ""
+        )
+        // Whole command names only: \left must not be read as \le followed by "ft"
+        s = RE_LATEX_COMMAND.replace(s) { syms[it.groupValues[1]] ?: it.value }
         s = s.replace("{", "").replace("}", "")
         val supMap = mapOf('0' to '⁰', '1' to '¹', '2' to '²', '3' to '³', '4' to '⁴', '5' to '⁵', '6' to '⁶', '7' to '⁷', '8' to '⁸', '9' to '⁹', '-' to '⁻', '+' to '⁺')
         val subMap = mapOf('0' to '₀', '1' to '₁', '2' to '₂', '3' to '₃', '4' to '₄', '5' to '₅', '6' to '₆', '7' to '₇', '8' to '₈', '9' to '₉')
@@ -640,6 +700,7 @@ $asyncEnhancer
     fun buildDocxBytes(title: String, source: String): ByteArray {
         val rawLines = source.replace("\r\n", "\n").replace("\r", "\n").split('\n')
         val bodyXml = StringBuilder(source.length * 3)
+        val linkTargets = mutableListOf<String>()
 
         var startIdx = 0
         val fmMeta = mutableListOf<Pair<String, String>>()
@@ -681,21 +742,22 @@ $asyncEnhancer
             fontName: String? = null,
             vertAlign: String? = null
         ): String = buildString {
+            // Word requires these elements in exactly this order
             append("<w:r><w:rPr>")
             if (fontName != null) append("<w:rFonts w:ascii=\"$fontName\" w:hAnsi=\"$fontName\"/>")
             if (bold) append("<w:b/>")
             if (italic) append("<w:i/>")
             if (strike) append("<w:strike/>")
-            if (underline) append("<w:u w:val=\"single\"/>")
-            append("<w:sz w:val=\"$sizeHalfPt\"/>")
             if (colorHex != null) append("<w:color w:val=\"$colorHex\"/>")
+            append("<w:sz w:val=\"$sizeHalfPt\"/>")
+            if (underline) append("<w:u w:val=\"single\"/>")
             if (fillHex != null) append("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"$fillHex\"/>")
             if (vertAlign != null) append("<w:vertAlign w:val=\"$vertAlign\"/>")
             append("</w:rPr><w:t xml:space=\"preserve\">${escXml(text)}</w:t></w:r>")
         }
 
         val inlineTokenRe = Regex(
-            """(`[^`]+`|<kbd>[^<]+</kbd>|\$\$[^$\n]+?\$\$|\$[^\s$\n][^$\n]*?\$|==[^=\n]+==|~~[^~]+~~|\*\*\*[^*]+\*\*\*|\*\*[^*]+\*\*|(?<!\w)\*[^*\s][^*]*\*|\^[^^\s]+\^|(?<!~)~[^~\s]+~(?!~)|\[[^\]]+]\([^)]+\)|\[\^[^\]]+])""",
+            """(`[^`]+`|<kbd>[^<]+</kbd>|\$\$[^$\n]+?\$\$|$INLINE_MATH|==[^=\n]+==|~~[^~]+~~|\*\*\*[^*]+\*\*\*|\*\*[^*]+\*\*|(?<!\w)\*[^*\s][^*]*\*|\^[^^\s]+\^|(?<!~)~[^~\s]+~(?!~)|\[[^\]]+]\([^)]+\)|\[\^[^\]]+])""",
             RegexOption.IGNORE_CASE
         )
 
@@ -754,7 +816,16 @@ $asyncEnhancer
                     }
                     tok.startsWith("[") && tok.contains("](") -> {
                         val label = tok.substring(1, tok.indexOf("]("))
-                        sb.append(runXml(label, bold = baseBold, underline = true, sizeHalfPt = baseSize, colorHex = "0E7490"))
+                        val target = tok.substring(tok.indexOf("](") + 2, tok.length - 1).trim()
+                        val run = runXml(label, bold = baseBold, underline = true, sizeHalfPt = baseSize, colorHex = "0E7490")
+                        when {
+                            RE_WEB_LINK.matches(target) -> {
+                                linkTargets.add(target)
+                                sb.append("<w:hyperlink r:id=\"rIdLink${linkTargets.size}\">$run</w:hyperlink>")
+                            }
+                            target.startsWith("#") -> sb.append(run)
+                            else -> sb.append(run).append(runXml(" ($target)", bold = baseBold, sizeHalfPt = baseSize, colorHex = baseColor))
+                        }
                     }
                     else -> sb.append(runXml(tok, bold = baseBold, sizeHalfPt = baseSize, colorHex = baseColor))
                 }
@@ -777,16 +848,16 @@ $asyncEnhancer
             bottomBorderHex: String? = null
         ) {
             bodyXml.append("<w:p><w:pPr>")
-            bodyXml.append("<w:spacing w:before=\"$spaceBefore\" w:after=\"$spaceAfter\"/>")
-            if (indentLeft > 0) bodyXml.append("<w:ind w:left=\"$indentLeft\"/>")
-            if (align != null) bodyXml.append("<w:jc w:val=\"$align\"/>")
-            if (fillHex != null) bodyXml.append("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"$fillHex\"/>")
             if (leftBorderHex != null || bottomBorderHex != null) {
                 bodyXml.append("<w:pBdr>")
                 if (leftBorderHex != null) bodyXml.append("<w:left w:val=\"single\" w:sz=\"18\" w:space=\"8\" w:color=\"$leftBorderHex\"/>")
                 if (bottomBorderHex != null) bodyXml.append("<w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"4\" w:color=\"$bottomBorderHex\"/>")
                 bodyXml.append("</w:pBdr>")
             }
+            if (fillHex != null) bodyXml.append("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"$fillHex\"/>")
+            bodyXml.append("<w:spacing w:before=\"$spaceBefore\" w:after=\"$spaceAfter\"/>")
+            if (indentLeft > 0) bodyXml.append("<w:ind w:left=\"$indentLeft\"/>")
+            if (align != null) bodyXml.append("<w:jc w:val=\"$align\"/>")
             bodyXml.append("</w:pPr>$runsXml</w:p>")
         }
 
@@ -942,11 +1013,12 @@ $asyncEnhancer
                         bodyXml.append("<w:$side w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"CBD5E1\"/>")
                     }
                     bodyXml.append("</w:tblBorders><w:tblCellMar><w:top w:w=\"80\" w:type=\"dxa\"/><w:left w:w=\"110\" w:type=\"dxa\"/><w:bottom w:w=\"80\" w:type=\"dxa\"/><w:right w:w=\"110\" w:type=\"dxa\"/></w:tblCellMar></w:tblPr>")
-                    bodyXml.append("<w:tr><w:trPr><w:tblHeader/><w:cantSplit/></w:trPr>")
+                    bodyXml.append("<w:tblGrid>" + "<w:gridCol w:w=\"$colW\"/>".repeat(headers.size) + "</w:tblGrid>")
+                    bodyXml.append("<w:tr><w:trPr><w:cantSplit/><w:tblHeader/></w:trPr>")
                     headers.forEachIndexed { ci, h ->
                         val jc = aligns.getOrElse(ci) { "left" }
                         bodyXml.append("<w:tc><w:tcPr><w:tcW w:w=\"$colW\" w:type=\"dxa\"/><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"E0F2F7\"/></w:tcPr>")
-                        bodyXml.append("<w:p><w:pPr><w:jc w:val=\"$jc\"/><w:spacing w:before=\"20\" w:after=\"20\"/></w:pPr>${buildInlineRuns(h, baseSize = 20, baseBold = true, baseColor = "0B5D74")}</w:p></w:tc>")
+                        bodyXml.append("<w:p><w:pPr><w:spacing w:before=\"20\" w:after=\"20\"/><w:jc w:val=\"$jc\"/></w:pPr>${buildInlineRuns(h, baseSize = 20, baseBold = true, baseColor = "0B5D74")}</w:p></w:tc>")
                     }
                     bodyXml.append("</w:tr>")
                     rows.forEachIndexed { ri, rCells ->
@@ -956,7 +1028,7 @@ $asyncEnhancer
                             val jc = aligns.getOrElse(ci) { "left" }
                             bodyXml.append("<w:tc><w:tcPr><w:tcW w:w=\"$colW\" w:type=\"dxa\"/>")
                             if (rowFill != null) bodyXml.append("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"$rowFill\"/>")
-                            bodyXml.append("</w:tcPr><w:p><w:pPr><w:jc w:val=\"$jc\"/><w:spacing w:before=\"20\" w:after=\"20\"/></w:pPr>${buildInlineRuns(rCells.getOrElse(ci) { "" }, baseSize = 20)}</w:p></w:tc>")
+                            bodyXml.append("</w:tcPr><w:p><w:pPr><w:spacing w:before=\"20\" w:after=\"20\"/><w:jc w:val=\"$jc\"/></w:pPr>${buildInlineRuns(rCells.getOrElse(ci) { "" }, baseSize = 20)}</w:p></w:tc>")
                         }
                         bodyXml.append("</w:tr>")
                     }
@@ -1000,8 +1072,8 @@ $asyncEnhancer
         }
 
         val documentXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-  <w:body>$bodyXml<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1080" w:right="1080" w:bottom="1080" w:left="1080"/></w:sectPr></w:body>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:body>$bodyXml<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1080" w:right="1080" w:bottom="1080" w:left="1080" w:header="708" w:footer="708" w:gutter="0"/></w:sectPr></w:body>
 </w:document>"""
 
         val contentTypes = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -1016,6 +1088,15 @@ $asyncEnhancer
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
 </Relationships>"""
 
+        val documentRels = buildString {
+            append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
+            append("""<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">""")
+            linkTargets.forEachIndexed { idx, target ->
+                append("""<Relationship Id="rIdLink${idx + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="${escXml(target)}" TargetMode="External"/>""")
+            }
+            append("</Relationships>")
+        }
+
         val baos = ByteArrayOutputStream()
         ZipOutputStream(baos).use { zos ->
             fun put(name: String, content: String) {
@@ -1026,6 +1107,7 @@ $asyncEnhancer
             put("[Content_Types].xml", contentTypes)
             put("_rels/.rels", rels)
             put("word/document.xml", documentXml)
+            put("word/_rels/document.xml.rels", documentRels)
         }
         return baos.toByteArray()
     }

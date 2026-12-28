@@ -72,6 +72,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -225,8 +226,13 @@ fun NovaPadScreen(
         }
     }
 
+    fun exportBaseName(): String = (activeTab?.name ?: "note")
+        .replace(Regex("\\.[A-Za-z0-9]+$"), "")
+        .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+        .ifBlank { "document" }
+
     fun exportHtml() {
-        val base = (activeTab?.name ?: "note").replace(Regex("\\.[A-Za-z0-9]+$"), "")
+        val base = exportBaseName()
         val html = NovaStudioExporter.buildStudioHtml(
             title = base,
             source = tfv.text,
@@ -247,7 +253,7 @@ fun NovaPadScreen(
 
     fun exportDocx() {
         runCatching {
-            val base = (activeTab?.name ?: "note").replace(Regex("\\.[A-Za-z0-9]+$"), "").ifBlank { "document" }
+            val base = exportBaseName()
             val bytes = NovaStudioExporter.buildDocxBytes(base, tfv.text)
             val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
             val file = File(exportDir, "$base.docx")
@@ -262,9 +268,11 @@ fun NovaPadScreen(
         }.onFailure { onShowMessage("DOCX export failed") }
     }
 
+    var printWebView by remember { mutableStateOf<WebView?>(null) }
+
     fun exportPdf() {
         runCatching {
-            val base = (activeTab?.name ?: "note").replace(Regex("\\.[A-Za-z0-9]+$"), "").ifBlank { "document" }
+            val base = exportBaseName()
             val html = NovaStudioExporter.buildStudioHtml(
                 title = base,
                 source = tfv.text,
@@ -273,11 +281,28 @@ fun NovaPadScreen(
             )
             val webView = WebView(context)
             webView.settings.javaScriptEnabled = true
+            printWebView = webView // keeps it alive until the print dialog has read the page
             webView.webViewClient = object : WebViewClient() {
+                private var started = false
+
                 override fun onPageFinished(view: WebView, url: String) {
-                    val pm = context.getSystemService(PrintManager::class.java)
-                    val adapter = view.createPrintDocumentAdapter(base)
-                    pm?.print("$base.pdf", adapter, PrintAttributes.Builder().build())
+                    if (started) return
+                    started = true
+                    printWhenDrawn(view, attemptsLeft = 50)
+                }
+
+                /** Diagrams and maths are drawn by scripts after the page has loaded; wait up to 10 s. */
+                private fun printWhenDrawn(view: WebView, attemptsLeft: Int) {
+                    view.evaluateJavascript("window.novaPending || 0") { pending ->
+                        if (pending != "0" && attemptsLeft > 0) {
+                            view.postDelayed({ printWhenDrawn(view, attemptsLeft - 1) }, 200L)
+                            return@evaluateJavascript
+                        }
+                        runCatching {
+                            context.getSystemService(PrintManager::class.java)
+                                .print("$base.pdf", view.createPrintDocumentAdapter(base), PrintAttributes.Builder().build())
+                        }.onFailure { onShowMessage("PDF export failed") }
+                    }
                 }
             }
             webView.loadDataWithBaseURL("https://novapad.local/", html, "text/html", "UTF-8", null)
@@ -1000,25 +1025,23 @@ fun NovaPadScreen(
                                     .background(if (usesCustomEditorPaper) palette.border else glassTokens.borderColor)
                             )
                         }
-                        NovaMarkdownPreview(
-                            source = tfv.text,
-                            palette = palette,
-                            language = activeTab?.language ?: NovaLanguage.MARKDOWN,
-                            onToggleTaskLine = { lineIdx, checked ->
-                                val lines = tfv.text.replace("\r\n", "\n").split('\n').toMutableList()
-                                if (lineIdx in lines.indices) {
-                                    lines[lineIdx] = lines[lineIdx].replaceFirst(
-                                        Regex("""\[([ xX])]"""),
-                                        if (checked) "[x]" else "[ ]"
-                                    )
-                                    val updated = lines.joinToString("\n")
-                                    val selEnd = tfv.selection.end.coerceIn(0, updated.length)
-                                    tfv = TextFieldValue(updated, TextRange(selEnd))
-                                    viewModel.updateNovaContent(updated)
-                                }
-                            },
-                            modifier = Modifier.weight(1f).fillMaxHeight()
-                        )
+                        // A new preview per tab, so one note's scroll position is not used for another
+                        key(activeTab?.id) {
+                            NovaMarkdownPreview(
+                                source = tfv.text,
+                                palette = palette,
+                                language = activeTab?.language ?: NovaLanguage.MARKDOWN,
+                                onToggleTaskLine = { lineIdx, checked ->
+                                    val updated = NovaStudioExporter.toggleTaskLine(tfv.text, lineIdx, checked)
+                                    if (updated != tfv.text) {
+                                        val selEnd = tfv.selection.end.coerceIn(0, updated.length)
+                                        tfv = TextFieldValue(updated, TextRange(selEnd))
+                                        viewModel.updateNovaContent(updated)
+                                    }
+                                },
+                                modifier = Modifier.weight(1f).fillMaxHeight()
+                            )
+                        }
                     }
                 }
             }
@@ -1620,7 +1643,8 @@ private fun NovaEditorPane(
     val visualTransformation = remember(highlightedCache) {
         VisualTransformation { raw ->
             val cached = highlightedCache
-            val out = if (cached != null && cached.text == raw.text) cached else AnnotatedString(raw.text)
+            // Keep the colours of the unchanged text until the new ones are ready, so typing does not flicker
+            val out = if (cached != null) NovaEngine.carryHighlight(cached, raw.text) else AnnotatedString(raw.text)
             TransformedText(out, OffsetMapping.Identity)
         }
     }

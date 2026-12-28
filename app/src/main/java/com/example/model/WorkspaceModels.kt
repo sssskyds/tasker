@@ -195,9 +195,22 @@ data class ReleaseNoteEntry(
 )
 
 object AppReleaseNotes {
-    const val CURRENT_VERSION = "2.4.2"
+    const val CURRENT_VERSION = "2.4.3"
 
     val entries: List<ReleaseNoteEntry> = listOf(
+        ReleaseNoteEntry(
+            version = "2.4.3",
+            date = "2026-12-28",
+            headline = "Data-Safety Fixes Restored & Preview/Export Repairs",
+            summary = "Brings back the 2.3.2 sync fixes that were missing from 2.4.0–2.4.2 and repairs the new Markdown preview and the Word and PDF export.",
+            highlights = listOf(
+                "Offline edits, tasks added before connecting a Sheet, and merges with the web app are safe again.",
+                "Notes can no longer run their own code in the Markdown preview through a specially written footnote.",
+                "Maths with <, > or & and \\left / \\right displays correctly, and prices like $5 and $10 are no longer treated as maths.",
+                "Word export keeps link addresses and follows the standard file layout; PDF export waits for diagrams and maths to finish.",
+                "Ticking a checklist box keeps your place in the preview, syntax colours no longer flicker while typing, and the Quick Tools bar can be turned off in NovaPad settings."
+            )
+        ),
         ReleaseNoteEntry(
             version = "2.4.2",
             date = "2026-12-22",
@@ -229,6 +242,18 @@ object AppReleaseNotes {
                 "Context-aware Quick Tools bar above the keyboard adapting to Markdown, Mermaid, C/C++, JS, Python, HTML, CSS, JSON, SQL, Shell, XML, and Plain Text.",
                 "Upgraded Markdown Studio Preview supporting YAML frontmatter, [TOC], footnotes, ==highlights==, GitHub callouts, aligned tables, KaTeX math, and Mermaid v11 diagrams.",
                 "Added File → Export as DOCX, Export / Print PDF, and Studio HTML export alongside live 2.5s Google Sheets sync."
+            )
+        ),
+        ReleaseNoteEntry(
+            version = "2.3.2",
+            date = "2026-12-28",
+            headline = "Data-Safety Fixes for Drive Sync",
+            summary = "Fixes cases where offline edits, tasks added before connecting a Sheet, or changes from the web app could be lost.",
+            highlights = listOf(
+                "Edits made offline are remembered when the app closes and are synced next time, instead of being replaced by the Sheet.",
+                "Tasks added before you connect a Google Sheet are kept and uploaded.",
+                "Merging now combines edits from phone and web, and no longer brings back tasks you deleted on the other device.",
+                "If the Sheet cannot be read, the save stops instead of overwriting it, and demo tasks can no longer replace a connected Sheet."
             )
         ),
         ReleaseNoteEntry(

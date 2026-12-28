@@ -2,3 +2,16 @@
 Thumbs.db
 desktop.ini
 *.log
+
+# Gradle and Android Studio
+.gradle/
+build/
+local.properties
+.idea/
+.kotlin/
+*.iml
+
+# Signing keys must never be committed
+*.keystore
+*.keystore.base64
+*.jks

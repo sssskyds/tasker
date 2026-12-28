@@ -13,7 +13,7 @@ object TaskMerge {
     private const val SEP = "\u001f"
     private val json = Json { ignoreUnknownKeys = true }
 
-    /** Reads the stored Sheet rows. Versions up to 2.3.1 stored them without the Task ID. */
+    /** Reads the stored Sheet rows. 2.3.1 and older, and 2.4.0 to 2.4.2, stored them without the Task ID. */
     fun parseRows(valuesJson: String): List<List<String>> =
         runCatching { json.decodeFromString<List<List<String>>>(valuesJson) }.getOrDefault(emptyList())
 
