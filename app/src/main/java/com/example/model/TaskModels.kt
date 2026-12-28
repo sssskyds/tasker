@@ -282,37 +282,6 @@ object TaskDateUtils {
             else -> TimelineBucket.LATER
         }
     }
-
-    fun taskDedupKey(t: TaskItem): String = listOf(
-        normalizeIso(t.date),
-        t.customer.trim().lowercase(),
-        t.project.trim().lowercase(),
-        t.ic.trim().lowercase(),
-        t.description.trim().lowercase()
-    ).joinToString("|")
-
-    fun mergeTasks(remote: List<TaskItem>, local: List<TaskItem>): List<TaskItem> {
-        val merged = LinkedHashMap<String, TaskItem>()
-        val keyById = HashMap<String, String>()
-        remote.forEach { t ->
-            val key = if (t.id.isNotBlank()) "id:${t.id}" else "k:${taskDedupKey(t)}"
-            merged[key] = t
-            if (t.id.isNotBlank()) keyById[t.id] = key
-        }
-        local.forEach { t ->
-            val existingKey = keyById[t.id]
-                ?: merged.entries.firstOrNull { taskDedupKey(it.value) == taskDedupKey(t) }?.key
-            val key = existingKey ?: if (t.id.isNotBlank()) "id:${t.id}" else "k:${taskDedupKey(t)}"
-            val prev = merged[key]
-            merged[key] = if (prev != null && prev.updatedAt.isNotBlank() && t.updatedAt.isNotBlank() && prev.updatedAt > t.updatedAt) {
-                prev
-            } else {
-                t
-            }
-            if (t.id.isNotBlank()) keyById[t.id] = key
-        }
-        return merged.values.mapIndexed { idx, item -> item.copy(sortOrder = idx) }
-    }
 }
 
 object CalendarPlannerUtils {

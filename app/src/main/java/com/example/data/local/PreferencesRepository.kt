@@ -45,6 +45,8 @@ data class StoredAppPreferences(
     val choiceLists: ChoiceLists = ChoiceLists(),
     val filterPresets: List<FilterPreset> = emptyList(),
     val lastSyncedSheetValuesJson: String = "",
+    /** Task changes on this phone that are not in the connected Sheet yet. */
+    val hasUnsyncedTasks: Boolean = false,
     val novaActiveTabIndex: Int = 0,
     val novaUntitledSeq: Int = 1,
     val novaSettings: NovaSettings = NovaSettings(),
@@ -73,6 +75,7 @@ class PreferencesRepository(
         val CHOICE_LISTS_JSON = stringPreferencesKey("choice_lists_json")
         val FILTER_PRESETS_JSON = stringPreferencesKey("filter_presets_json")
         val LAST_SHEET_VALUES_JSON = stringPreferencesKey("last_sheet_values_json")
+        val UNSYNCED_TASKS = booleanPreferencesKey("unsynced_tasks")
         val NOVA_ACTIVE_TAB = intPreferencesKey("nova_active_tab")
         val NOVA_UNTITLED_SEQ = intPreferencesKey("nova_untitled_seq")
         val NOVA_THEME = stringPreferencesKey("nova_theme")
@@ -143,6 +146,7 @@ class PreferencesRepository(
             choiceLists = lists,
             filterPresets = presets,
             lastSyncedSheetValuesJson = prefs[Keys.LAST_SHEET_VALUES_JSON] ?: "",
+            hasUnsyncedTasks = prefs[Keys.UNSYNCED_TASKS] ?: false,
             novaActiveTabIndex = prefs[Keys.NOVA_ACTIVE_TAB] ?: 0,
             novaUntitledSeq = prefs[Keys.NOVA_UNTITLED_SEQ] ?: 1,
             novaSettings = NovaSettings(
@@ -267,6 +271,10 @@ class PreferencesRepository(
 
     suspend fun saveFilterPresets(presets: List<FilterPreset>) {
         context.dataStore.edit { it[Keys.FILTER_PRESETS_JSON] = json.encodeToString(presets) }
+    }
+
+    suspend fun setHasUnsyncedTasks(unsynced: Boolean) {
+        context.dataStore.edit { it[Keys.UNSYNCED_TASKS] = unsynced }
     }
 
     suspend fun saveLastSheetValuesJson(valuesJson: String) {

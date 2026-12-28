@@ -195,9 +195,21 @@ data class ReleaseNoteEntry(
 )
 
 object AppReleaseNotes {
-    const val CURRENT_VERSION = "2.3.1"
+    const val CURRENT_VERSION = "2.3.2"
 
     val entries: List<ReleaseNoteEntry> = listOf(
+        ReleaseNoteEntry(
+            version = "2.3.2",
+            date = "2026-12-28",
+            headline = "Data-Safety Fixes for Drive Sync",
+            summary = "Fixes cases where offline edits, tasks added before connecting a Sheet, or changes from the web app could be lost.",
+            highlights = listOf(
+                "Edits made offline are remembered when the app closes and are synced next time, instead of being replaced by the Sheet.",
+                "Tasks added before you connect a Google Sheet are kept and uploaded.",
+                "Merging now combines edits from phone and web, and no longer brings back tasks you deleted on the other device.",
+                "If the Sheet cannot be read, the save stops instead of overwriting it, and demo tasks can no longer replace a connected Sheet."
+            )
+        ),
         ReleaseNoteEntry(
             version = "2.3.1",
             date = "2026-12-20",

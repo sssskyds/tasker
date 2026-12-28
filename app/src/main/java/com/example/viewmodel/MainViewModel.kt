@@ -40,6 +40,7 @@ import com.example.model.TaskCreateDraft
 import com.example.model.TaskDateUtils
 import com.example.model.TaskFilters
 import com.example.model.TaskItem
+import com.example.model.TaskMerge
 import com.example.model.TrackerViewMode
 import com.example.model.TrashedTask
 import com.example.model.VersionSnapshot
@@ -222,6 +223,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var lastSnapshotMs = 0L
     private var needsSnapshot = false
     private var editRev = 0
+    private var taskWriteJob: Job? = null
+    private val taskSyncMutex = Mutex()
     private var untitledSeq = 1
     private var connectivityCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -231,6 +234,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         initialValue = StoredAppPreferences()
     )
     private val currentPrefs: StoredAppPreferences get() = prefsState.value
+    /** Straight from storage: `currentPrefs` can lag behind right after a write (e.g. switching Sheets). */
+    private suspend fun storedPrefs(): StoredAppPreferences = repo.preferencesFlow.first()
 
     private val baseDataFlow = combine(
         repo.tasksFlow,
@@ -404,6 +409,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 novaLocalDirty = savedMeta.localDirty
             }
             refreshNovaUndoRedoState()
+            // Edits made offline before the app was closed still have to reach the Sheet
+            if (prefs.hasUnsyncedTasks) {
+                _driveRuntime.update { it.copy(isDirty = true, syncLabel = "Unsaved changes") }
+            }
             restoreSavedGoogleSession(prefs)
             startNovaLivePollingLoop()
         }
@@ -1095,9 +1104,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun commitTasksChange(tasks: List<TaskItem>) {
+        val stamped = TaskMerge.stampEdited(uiState.value.allTasks, tasks, Instant.now().toString())
         editRev++
-        viewModelScope.launch {
-            repo.saveTasksLocally(tasks)
+        val previousWrite = taskWriteJob
+        taskWriteJob = viewModelScope.launch {
+            previousWrite?.join()
+            repo.prefs.setHasUnsyncedTasks(true)
+            repo.saveTasksLocally(stamped)
         }
         _driveRuntime.update {
             it.copy(
@@ -1140,9 +1153,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun loadDemoData() {
+        if (currentPrefs.connectedSheetId.isNotBlank()) {
+            emitToast("Demo tasks would replace the ones in your connected Sheet, so they were not loaded", ToastKind.ERROR)
+            return
+        }
         viewModelScope.launch {
             val (demoTasks, demoLists) = repo.demoSampleTasks()
-            pushTaskUndo(uiState.value.allTasks)
+            val current = uiState.value.allTasks
+            if (current.isNotEmpty()) repo.createLocalSnapshot(current, "Before demo ")
+            pushTaskUndo(current)
             repo.saveTasksLocally(demoTasks)
             repo.prefs.saveChoiceLists(demoLists)
             repo.createLocalSnapshot(demoTasks, "Local ")
@@ -1389,9 +1408,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             emitToast("Sign in with Google first", ToastKind.ERROR)
             return
         }
-        viewModelScope.launch {
+        viewModelScope.launch { taskSyncMutex.withLock {
             _driveRuntime.update { it.copy(isSyncing = true, syncLabel = "Creating sheet…") }
             val prevSheetId = currentPrefs.connectedSheetId
+            keepUnsyncedTasksBeforeLeaving(prevSheetId)
             runCatching {
                 repo.drive.createNewTrackerSheet(
                     title = title,
@@ -1409,6 +1429,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _remoteTasksAvailable.value = false
                 repo.prefs.saveConnectedSheet(res.sheetId, res.title, res.taskTabTitle)
                 repo.prefs.saveLastSheetValuesJson("[]")
+                val hasTasks = repo.currentTasks().isNotEmpty()
+                repo.prefs.setHasUnsyncedTasks(hasTasks)
                 _driveRuntime.update {
                     it.copy(
                         sheetId = res.sheetId,
@@ -1416,14 +1438,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         taskTabTitle = res.taskTabTitle,
                         taskSheetId = res.taskSheetId,
                         isSyncing = false,
-                        isDirty = false,
+                        isDirty = hasTasks,
                         syncLabel = "Created & connected"
                     )
                 }
                 _showDrivePicker.value = false
                 _showSetupSheet.value = false
                 emitToast("Created & connected: ${res.title}", ToastKind.SUCCESS)
-                if (uiState.value.allTasks.isNotEmpty()) {
+                if (hasTasks) {
                     saveToDrive(manual = false, forceOverwrite = true)
                 }
                 requestNovaSync(
@@ -1439,10 +1461,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 emitToast("Could not create sheet: ${err.message}", ToastKind.ERROR)
             }
+        } }
+    }
+
+    /**
+     * Before switching Sheets: sync pending edits to the old one, or keep them as a local version.
+     * The caller holds [taskSyncMutex].
+     */
+    private suspend fun keepUnsyncedTasksBeforeLeaving(sheetId: String) {
+        taskWriteJob?.join()
+        if (sheetId.isBlank() || !_driveRuntime.value.isDirty) return
+        val tasks = repo.currentTasks()
+        val prefs = storedPrefs()
+        val outcome = runCatching {
+            repo.drive.saveTasksSafe(
+                sheetId = sheetId,
+                taskTabTitle = prefs.connectedTaskTabTitle,
+                taskSheetId = _driveRuntime.value.taskSheetId,
+                tasks = tasks,
+                lastSheetValuesJson = prefs.lastSyncedSheetValuesJson,
+                forceOverwrite = false,
+                createSnapshot = false,
+                clientId = prefs.oauthClientId,
+                clientSecret = prefs.oauthClientSecret
+            )
+        }.onFailure { if (it is CancellationException) throw it }.getOrNull()
+        if (outcome is SaveTasksOutcome.Success) {
+            repo.prefs.saveLastSheetValuesJson(outcome.newLastSheetValuesJson)
+        } else {
+            repo.createLocalSnapshot(tasks, "Unsynced ")
+            emitToast("Unsynced changes from the previous Sheet were kept in Version History", ToastKind.INFO)
         }
     }
 
-    fun connectSheetByIdOrUrl(input: String, silent: Boolean = false) {
+    fun connectSheetByIdOrUrl(input: String, silent: Boolean = false, discardLocal: Boolean = false) {
         val sheetId = repo.drive.extractSpreadsheetId(input)
         if (sheetId == null) {
             if (!silent) emitToast("Paste a valid Google Sheets link or spreadsheet ID", ToastKind.ERROR)
@@ -1452,16 +1504,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (!silent) emitToast("Sign in with Google first", ToastKind.ERROR)
             return
         }
-        viewModelScope.launch {
+        viewModelScope.launch { taskSyncMutex.withLock {
             _driveRuntime.update { it.copy(isSyncing = true, syncLabel = "Connecting…") }
-            val prevSheetId = currentPrefs.connectedSheetId
+            val prevSheetId = storedPrefs().connectedSheetId
+            val revBeforeLoad = editRev
+            if (prevSheetId != sheetId) keepUnsyncedTasksBeforeLeaving(prevSheetId)
             runCatching {
                 val res = repo.drive.connectSheet(sheetId, currentPrefs.oauthClientId, currentPrefs.oauthClientSecret)
                 val lists = repo.drive.loadChoiceLists(res.sheetId, res.allTabs, currentPrefs.oauthClientId, currentPrefs.oauthClientSecret)
                 val (tasks, rawValuesJson) = repo.drive.loadTaskRows(res.sheetId, res.taskTabTitle, currentPrefs.oauthClientId, currentPrefs.oauthClientSecret)
                 Triple(res, lists, tasks to rawValuesJson)
             }.onSuccess { (res, loadedLists, tasksPair) ->
-                val (tasks, rawJson) = tasksPair
+                val (remoteTasks, rawJson) = tasksPair
+                taskWriteJob?.join()
+                // Tasks that exist only on this phone are merged in and uploaded, never replaced:
+                // everything added before a Sheet was connected, or unsynced edits to this one.
+                val sameSheet = prevSheetId == res.sheetId
+                val keepLocal = if (discardLocal) {
+                    sameSheet && editRev != revBeforeLoad
+                } else {
+                    prevSheetId.isBlank() || (sameSheet && _driveRuntime.value.isDirty)
+                }
+                val tasks = if (keepLocal) {
+                    val untouchedDemo = repo.demoSampleTasks().first.associate { it.id to TaskMerge.core(it) }
+                    val base = if (sameSheet) TaskMerge.parseRows(storedPrefs().lastSyncedSheetValuesJson) else emptyList()
+                    val local = repo.currentTasks().filter { sameSheet || untouchedDemo[it.id] != TaskMerge.core(it) }
+                    TaskMerge.merge(base, remoteTasks, local)
+                } else {
+                    remoteTasks
+                }
+                val hasLocalChanges = !TaskMerge.sameContent(tasks, remoteTasks)
                 val mergedLists = mergeAutoDiscoveredLists(loadedLists ?: ChoiceLists(), tasks)
                 if (prevSheetId.isNotBlank() && prevSheetId != res.sheetId) {
                     repo.drive.clearSheetCaches(prevSheetId)
@@ -1476,8 +1548,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _remoteTasksAvailable.value = false
                 repo.prefs.saveConnectedSheet(res.sheetId, res.title, res.taskTabTitle)
                 repo.prefs.saveChoiceLists(mergedLists)
-                repo.prefs.saveLastSheetValuesJson(rawJson)
                 repo.saveTasksLocally(tasks)
+                repo.prefs.setHasUnsyncedTasks(hasLocalChanges)
+                repo.prefs.saveLastSheetValuesJson(rawJson)
                 _driveRuntime.update {
                     it.copy(
                         sheetId = res.sheetId,
@@ -1485,13 +1558,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         taskTabTitle = res.taskTabTitle,
                         taskSheetId = res.taskSheetId,
                         isSyncing = false,
-                        isDirty = false,
+                        isDirty = hasLocalChanges,
                         syncLabel = "Connected"
                     )
                 }
                 _showDrivePicker.value = false
                 _showSetupSheet.value = false
                 if (!silent) emitToast("Connected: ${res.title}", ToastKind.SUCCESS)
+                if (hasLocalChanges) {
+                    needsSnapshot = true
+                    saveToDrive(manual = false)
+                }
                 requestNovaSync(
                     reason = NovaSyncReason.CONNECT,
                     sheetIdOverride = res.sheetId,
@@ -1510,7 +1587,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (!silent) emitToast("Could not open sheet: $msg", ToastKind.ERROR)
                 }
             }
-        }
+        } }
     }
 
     fun confirmConvertXlsx() {
@@ -1542,29 +1619,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    fun refreshFromDrive() {
+    fun refreshFromDrive(discardLocal: Boolean = false) {
         val sheetId = currentPrefs.connectedSheetId
         if (sheetId.isBlank() || repo.oauth.accessToken == null) {
             emitToast("Sign in and connect a sheet first", ToastKind.ERROR)
             return
         }
-        connectSheetByIdOrUrl(sheetId)
+        connectSheetByIdOrUrl(sheetId, discardLocal = discardLocal)
     }
 
     fun saveToDrive(manual: Boolean, forceOverwrite: Boolean = false) {
-        viewModelScope.launch {
-            val tasks = uiState.value.allTasks
+        viewModelScope.launch { taskSyncMutex.withLock {
+            taskWriteJob?.join()
+            val prefs = storedPrefs()
+            val r0 = editRev
+            val tasks = repo.currentTasks()
             if (manual) {
                 repo.createLocalSnapshot(tasks, "Local ")
             }
-            val sheetId = currentPrefs.connectedSheetId
+            val sheetId = prefs.connectedSheetId
             if (repo.oauth.accessToken == null || sheetId.isBlank()) {
                 if (manual) emitToast("Saved locally (connect Google Drive to sync to Sheets)", ToastKind.SUCCESS)
-                _driveRuntime.update { it.copy(isDirty = false, syncLabel = "Saved locally") }
-                return@launch
+                // Still not in the Sheet, so isDirty has to stay as it is
+                _driveRuntime.update { it.copy(syncLabel = "Saved locally") }
+                return@withLock
             }
 
-            val r0 = editRev
             _driveRuntime.update {
                 it.copy(isSyncing = true, syncLabel = if (manual) "Saving…" else "Auto-saving…")
             }
@@ -1575,14 +1655,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             runCatching {
                 repo.drive.saveTasksSafe(
                     sheetId = sheetId,
-                    taskTabTitle = currentPrefs.connectedTaskTabTitle,
+                    taskTabTitle = prefs.connectedTaskTabTitle,
                     taskSheetId = _driveRuntime.value.taskSheetId,
                     tasks = tasks,
-                    lastSheetValuesJson = currentPrefs.lastSyncedSheetValuesJson,
+                    lastSheetValuesJson = prefs.lastSyncedSheetValuesJson,
                     forceOverwrite = forceOverwrite,
                     createSnapshot = createSnap,
-                    clientId = currentPrefs.oauthClientId,
-                    clientSecret = currentPrefs.oauthClientSecret
+                    clientId = prefs.oauthClientId,
+                    clientSecret = prefs.oauthClientSecret
                 )
             }.onSuccess { outcome ->
                 when (outcome) {
@@ -1594,9 +1674,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     is SaveTasksOutcome.Success -> {
                         repo.prefs.saveLastSheetValuesJson(outcome.newLastSheetValuesJson)
+                        if (editRev == r0) repo.prefs.setHasUnsyncedTasks(false)
                         _remoteTasksAvailable.value = false
                         lastKnownSheetModifiedTime = runCatching {
-                            repo.drive.fetchSpreadsheetModifiedTime(sheetId, currentPrefs.oauthClientId, currentPrefs.oauthClientSecret)
+                            repo.drive.fetchSpreadsheetModifiedTime(sheetId, prefs.oauthClientId, prefs.oauthClientSecret)
                         }.getOrNull() ?: lastKnownSheetModifiedTime
                         if (outcome.snapshotCreated) {
                             needsSnapshot = false
@@ -1632,19 +1713,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 emitToast("Save failed: ${err.message}", ToastKind.ERROR)
             }
-        }
+        } }
     }
 
     fun resolveConflictReload() {
         _showConflictDialog.value = false
-        refreshFromDrive()
+        refreshFromDrive(discardLocal = true)
     }
 
     fun resolveConflictMerge() {
         _showConflictDialog.value = false
         val sheetId = currentPrefs.connectedSheetId
         if (sheetId.isBlank() || repo.oauth.accessToken == null) return
-        viewModelScope.launch {
+        viewModelScope.launch { taskSyncMutex.withLock {
             _driveRuntime.update { it.copy(isSyncing = true, syncLabel = "Merging…") }
             runCatching {
                 repo.drive.fetchRemoteTasks(
@@ -1653,41 +1734,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     clientId = currentPrefs.oauthClientId,
                     clientSecret = currentPrefs.oauthClientSecret
                 )
-            }.onSuccess { (remoteTasks, _) ->
-                val localTasks = uiState.value.allTasks
+            }.onSuccess { (remoteTasks, remoteJson) ->
+                taskWriteJob?.join()
+                val localTasks = repo.currentTasks()
                 pushTaskUndo(localTasks)
-                val merged = TaskDateUtils.mergeTasks(remoteTasks, localTasks)
+                val base = TaskMerge.parseRows(storedPrefs().lastSyncedSheetValuesJson)
+                val merged = TaskMerge.merge(base, remoteTasks, localTasks)
+                editRev++
+                repo.prefs.setHasUnsyncedTasks(true)
                 repo.saveTasksLocally(merged)
-                // Save merged result directly to Drive
-                val outcome = runCatching {
-                    repo.drive.saveTasksSafe(
-                        sheetId = sheetId,
-                        taskTabTitle = currentPrefs.connectedTaskTabTitle,
-                        taskSheetId = _driveRuntime.value.taskSheetId,
-                        tasks = merged,
-                        lastSheetValuesJson = "",
-                        forceOverwrite = true,
-                        createSnapshot = true,
-                        clientId = currentPrefs.oauthClientId,
-                        clientSecret = currentPrefs.oauthClientSecret
-                    )
-                }.getOrNull()
-                if (outcome is SaveTasksOutcome.Success) {
-                    repo.prefs.saveLastSheetValuesJson(outcome.newLastSheetValuesJson)
-                    val timeStr = LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm"))
-                    _driveRuntime.update {
-                        it.copy(isSyncing = false, isDirty = false, syncLabel = "Merged $timeStr", lastSyncedLabel = timeStr)
-                    }
-                    emitToast("Merged ${merged.size} tasks & saved to Drive", ToastKind.SUCCESS)
-                } else {
-                    _driveRuntime.update { it.copy(isSyncing = false, syncLabel = "Merged locally") }
-                    emitToast("Merged locally — tap Save to retry Drive sync", ToastKind.INFO)
-                }
+                // These Sheet changes are now taken into account; anything newer raises a new conflict
+                repo.prefs.saveLastSheetValuesJson(remoteJson)
+                needsSnapshot = true
+                _driveRuntime.update { it.copy(isSyncing = false, isDirty = true, syncLabel = "Merged locally") }
+                emitToast("Merged ${merged.size} tasks — saving to Drive…", ToastKind.SUCCESS)
+                saveToDrive(manual = false)
             }.onFailure { err ->
                 _driveRuntime.update { it.copy(isSyncing = false, syncLabel = "Merge failed") }
                 emitToast("Could not merge: ${err.message}", ToastKind.ERROR)
             }
-        }
+        } }
     }
 
     fun resolveConflictOverwrite() {
@@ -1762,19 +1828,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun restoreVersion(snapshot: VersionSnapshot) {
-        viewModelScope.launch {
+        viewModelScope.launch { taskSyncMutex.withLock {
             if (snapshot.isLocal) {
                 val current = uiState.value.allTasks
                 repo.createLocalSnapshot(current, "Pre-restore ")
                 val restored = repo.decodeSnapshotTasks(snapshot.tasksJson)
                 pushTaskUndo(current)
-                repo.saveTasksLocally(restored)
+                commitTasksChange(restored)
                 emitToast("Local version restored", ToastKind.SUCCESS)
                 return@launch
             }
             val sheetId = currentPrefs.connectedSheetId
             if (repo.oauth.accessToken == null || sheetId.isBlank()) return@launch
             _versionsLoading.value = true
+            taskWriteJob?.join()
+            val current = repo.currentTasks()
+            repo.createLocalSnapshot(current, "Pre-restore ")
             runCatching {
                 repo.drive.restoreBackupTab(
                     sheetId = sheetId,
@@ -1785,15 +1854,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     clientSecret = currentPrefs.oauthClientSecret
                 )
             }.onSuccess { (tasks, rawJson) ->
-                repo.prefs.saveLastSheetValuesJson(rawJson)
                 repo.saveTasksLocally(tasks)
+                repo.prefs.setHasUnsyncedTasks(false)
+                repo.prefs.saveLastSheetValuesJson(rawJson)
+                _driveRuntime.update { it.copy(isDirty = false) }
+                pushTaskUndo(current)
                 loadVersionHistory()
                 emitToast("Version restored from Drive", ToastKind.SUCCESS)
             }.onFailure { err ->
                 emitToast("Restore failed: ${err.message}", ToastKind.ERROR)
             }
             _versionsLoading.value = false
-        }
+        } }
     }
 
     fun deleteVersion(snapshot: VersionSnapshot) {
@@ -2357,11 +2429,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun checkRemoteTaskUpdates(sheetId: String, prefs: StoredAppPreferences) {
         if (_driveRuntime.value.isSyncing) return
-        runCatching {
+        taskSyncMutex.withLock { runCatching {
             repo.drive.loadTaskRows(sheetId, prefs.connectedTaskTabTitle, prefs.oauthClientId, prefs.oauthClientSecret)
         }.onSuccess { (remoteTasks, rawJson) ->
-            if (rawJson != prefs.lastSyncedSheetValuesJson) {
-                if (!_driveRuntime.value.isDirty) {
+            // The user may have switched to another Sheet just before this read
+            taskWriteJob?.join()
+            val stored = storedPrefs()
+            if (stored.connectedSheetId != sheetId) return@onSuccess
+            val base = stored.lastSyncedSheetValuesJson
+            val dirty = _driveRuntime.value.isDirty
+            if (if (dirty) TaskMerge.sheetChanged(base, TaskMerge.parseRows(rawJson)) else rawJson != base) {
+                if (!dirty) {
                     repo.prefs.saveLastSheetValuesJson(rawJson)
                     repo.saveTasksLocally(remoteTasks)
                     _remoteTasksAvailable.value = false
@@ -2370,7 +2448,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _showConflictDialog.value = true
                 }
             }
-        }
+        } }
     }
 
     fun syncNovaManually() {

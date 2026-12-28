@@ -5,6 +5,7 @@ import com.example.data.remote.GoogleOAuthManager
 import com.example.model.NovaLanguage
 import com.example.model.TaskDateUtils
 import com.example.model.TaskItem
+import com.example.model.TaskMerge
 import com.example.model.TimelineBucket
 import com.example.util.NovaEngine
 import org.junit.Assert.assertEquals
@@ -140,7 +141,7 @@ class TaskTrackerLogicTest {
             )
         )
 
-        val merged = TaskDateUtils.mergeTasks(remote, local)
+        val merged = TaskMerge.merge(emptyList(), remote, local)
         assertEquals(3, merged.size)
         val shared = merged.first { it.description == "Shared task" }
         assertEquals("Done", shared.status)
@@ -397,7 +398,7 @@ class TaskTrackerLogicTest {
         )
         assertTrue(populated.hasTaskCreateDraft)
         assertTrue(populated.hasPlanCreateDraft)
-        assertEquals(4, populated.activeDraftCount)
+        assertEquals(3, populated.activeDraftCount) // the day quick-add is not counted on purpose
 
         val whitespaceOnly = com.example.model.WorkspaceDrafts(
             taskCreateDraft = com.example.model.TaskCreateDraft(project = "   ", description = "\n"),
@@ -410,8 +411,8 @@ class TaskTrackerLogicTest {
 
     @Test
     fun appReleaseNotesExposeCurrentVersionAndPreviousEntries() {
-        assertEquals("2.2.0", com.example.model.AppReleaseNotes.CURRENT_VERSION)
-        assertEquals("2.2.0", com.example.model.AppReleaseNotes.latest.version)
+        assertEquals(BuildConfig.VERSION_NAME, com.example.model.AppReleaseNotes.CURRENT_VERSION)
+        assertEquals(BuildConfig.VERSION_NAME, com.example.model.AppReleaseNotes.latest.version)
         assertTrue(com.example.model.AppReleaseNotes.latest.highlights.size >= 4)
         assertTrue(com.example.model.AppReleaseNotes.previous.isNotEmpty())
     }
@@ -693,7 +694,7 @@ class TaskTrackerLogicTest {
         assertEquals("2026-12-19", TaskDateUtils.normalizeIso("2026-12-19T14:30:00Z"))
         val remoteTask = TaskItem(id = "task-123", date = "2026-12-19", description = "Old desc", updatedAt = "2026-12-19T10:00:00Z")
         val localEdited = TaskItem(id = "task-123", date = "2026-12-20", description = "New desc", updatedAt = "2026-12-19T12:00:00Z")
-        val mergedTasks = TaskDateUtils.mergeTasks(listOf(remoteTask), listOf(localEdited))
+        val mergedTasks = TaskMerge.merge(emptyList(), listOf(remoteTask), listOf(localEdited))
         assertEquals(1, mergedTasks.size)
         assertEquals("New desc", mergedTasks[0].description)
     }

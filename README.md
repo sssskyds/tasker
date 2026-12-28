@@ -2,6 +2,15 @@
 
 A native Android (Kotlin + Jetpack Compose + Material 3) rewrite of **Daily Task Tracker + NovaPad — Drive Sync (`v1.3.0`)**. Works fully offline with local Room & DataStore persistence and syncs directly with **Google Drive & Google Sheets** using OAuth 2.0 PKCE.
 
+**Current version: 2.3.2** — also shown in Settings → Version Info. Full history in [CHANGELOG.md](CHANGELOG.md).
+
+## What's New in v2.3.2
+
+- **Offline edits are safe**: they are remembered when the app closes and synced next time.
+- **Tasks added before connecting a Sheet are kept** and uploaded.
+- **Better merging with the web app**: edits from both devices are combined and deleted tasks stay deleted.
+- **The app compiles again** from a fresh clone, and release builds can use your own signing key.
+
 ## Features
 
 - **Daily Task Tracker**:
@@ -28,6 +37,20 @@ A native Android (Kotlin + Jetpack Compose + Material 3) rewrite of **Daily Task
 3. Register the redirect URI `com.aistudio.tasktracker.nvpdtx:/oauth2redirect`.
 4. Enter your OAuth Client ID in the app's **Google Drive Setup** dialog and tap **Sign in with Google**, or paste a valid OAuth access token directly.
 5. Connect a Google Sheet by URL/ID or pick one from Drive (`.xlsx` files can be converted to Google Sheets in-app).
+
+## Build
+
+Needs JDK 17 or newer and the Android SDK (platform 36).
+
+```bash
+./gradlew testDebugUnitTest   # unit tests
+./gradlew assembleDebug       # app/build/outputs/apk/debug/
+./gradlew assembleRelease
+```
+
+To sign release builds with your own key, set these in `~/.gradle/gradle.properties` or as environment variables (never commit them):
+`RELEASE_STORE_FILE` (full path), `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_ALIAS`, `RELEASE_KEY_PASSWORD`.
+Without them the release build uses the debug key, which is not suitable for publishing. After changing the key, add its SHA-1 to your Android OAuth client in Google Cloud Console and uninstall the old app before installing the new one. Sync your tasks first, because uninstalling deletes the data on the phone.
 
 ## Tech Stack
 
